@@ -1,10 +1,12 @@
 #include "../stdafx.h"
 #include "hook_runtime.h"
+#include "alloc_probe.h"
 #include "delphi_bridge_x86.h"
 #include "file_move_batch.h"
 #include "target_resolver.h"
 #include "trace_buffer.h"
 #include "tree_notification_batch.h"
+#include "va_arena.h"
 
 #include <atomic>
 #include <stdio.h>
@@ -71,6 +73,12 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
+	// Phase 1 PoC (default off).  The arena is reserved before anything leaks
+	// Fragmentation into the address space; both modules read inject_dll.ini and
+	// install nothing when their setting is 0.  They log their own start
+	// diagnostic lines (va_arena_* / alloc_probe_*).
+	InstallVaArena();
+	InstallAllocProbe();
 	const bool traceEnabled = ReadTraceSetting();
 	const bool batchEnabled = ReadInternalSetting("FileMoveBatch", 1) != 0;
 	const bool listDeleteBatchEnabled = batchEnabled

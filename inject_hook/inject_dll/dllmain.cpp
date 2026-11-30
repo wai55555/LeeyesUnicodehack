@@ -30,6 +30,8 @@
 #include <psapi.h>
 #endif
 #include "leeyes_internal/hook_runtime.h"
+#include "leeyes_internal/alloc_probe.h"
+#include "leeyes_internal/va_arena.h"
 #if UNICODEHACK_PLUGIN_DEBUG
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -5187,6 +5189,15 @@ void LogFailureEventText( const char* api, const char* module, const char* input
 		api ? api : "?", module ? module : "", firstResult, finalResult,
 		(unsigned long)lastError, input ? inputText : "<null>");
 	LogFailureResourceState(log);
+	// Phase 0/1 diagnostics (no-ops unless AllocProbe=1 / VaArena=1).  Bounded:
+	// only the first failures carry the histogram so a failing run cannot turn
+	// the failure log itself into a workload.
+	static std::atomic<unsigned long> probeSummaryCount(0);
+	if( probeSummaryCount.fetch_add(1, std::memory_order_relaxed) < 32 )
+	{
+		LeeyesInternal::AllocProbeAppendFailureSummary(log);
+		LeeyesInternal::VaArenaAppendFailureSummary(log);
+	}
 	void* stack[12] = {};
 	USHORT stackCount = ::CaptureStackBackTrace(1, _countof(stack), stack, nullptr);
 	fprintf(log, "stack");
@@ -6466,6 +6477,8 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		::CoUninitialize();
 		break;
 	case DLL_PROCESS_DETACH:
+		LeeyesInternal::ShutdownVaArena();
+		LeeyesInternal::ShutdownAllocProbe();
 		#if UNICODEHACK_PLUGIN_DEBUG
 		SusieAM00::StopImagePluginDiagnostics();
 		#endif

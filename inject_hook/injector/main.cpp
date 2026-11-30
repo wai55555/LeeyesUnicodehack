@@ -433,6 +433,68 @@ static SIZE_T GetAddressSpaceUsage(HANDLE process)
 	return used;
 }
 
+// Diagnostic memory map: which committed ranges actually hold the address space.
+// Region type/protect separates image, mapped-file and private (heap/allocator)
+// memory, which the allocation histogram alone cannot do.
+static void WriteMemoryMapSummary(HANDLE process, SweepLogger* logger)
+{
+	if( !process || !logger ) return;
+	struct Entry { ULONG_PTR base; SIZE_T size; DWORD type; DWORD protect; };
+	std::vector<Entry> largeRegions;
+	unsigned long long privateTotal = 0, mappedTotal = 0, imageTotal = 0;
+	unsigned long long privateLargest = 0;
+	ULONG_PTR address = 0;
+	for(;;)
+	{
+		MEMORY_BASIC_INFORMATION information = {};
+		SIZE_T queried = ::VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address),
+			&information, sizeof(information));
+		if( queried == 0 ) break;
+		if( information.State == MEM_COMMIT )
+		{
+			if( information.Type == MEM_PRIVATE ) privateTotal += information.RegionSize;
+			else if( information.Type == MEM_MAPPED ) mappedTotal += information.RegionSize;
+			else if( information.Type == MEM_IMAGE ) imageTotal += information.RegionSize;
+			if( information.Type == MEM_PRIVATE && information.RegionSize > privateLargest )
+				privateLargest = information.RegionSize;
+			if( information.RegionSize >= 1u * 1024u * 1024u )
+			{
+				Entry entry = {};
+				entry.base = reinterpret_cast<ULONG_PTR>(information.BaseAddress);
+				entry.size = information.RegionSize;
+				entry.type = information.Type;
+				entry.protect = information.Protect;
+				largeRegions.push_back(entry);
+			}
+		}
+		ULONG_PTR next = reinterpret_cast<ULONG_PTR>(information.BaseAddress)
+			+ information.RegionSize;
+		if( next <= address ) break;
+		address = next;
+	}
+	logger->Write(L"memory_map_summary private=" + std::to_wstring(privateTotal)
+		+ L" mapped=" + std::to_wstring(mappedTotal)
+		+ L" image=" + std::to_wstring(imageTotal)
+		+ L" private_largest_region=" + std::to_wstring(privateLargest)
+		+ L" regions_over_1mb=" + std::to_wstring(largeRegions.size()), true);
+	// Largest first, capped: the tail is many small regions and not informative.
+	std::sort(largeRegions.begin(), largeRegions.end(),
+		[](const Entry& left, const Entry& right) { return left.size > right.size; });
+	const size_t limit = largeRegions.size() < 12 ? largeRegions.size() : 12;
+	for( size_t index = 0; index < limit; ++index )
+	{
+		const Entry& entry = largeRegions[index];
+		wchar_t line[160] = {};
+		swprintf_s(line, L"memory_map_region rank=%u base=0x%llx size=%llu type=%lu protect=0x%lx",
+			static_cast<unsigned>(index + 1),
+			static_cast<unsigned long long>(entry.base),
+			static_cast<unsigned long long>(entry.size),
+			static_cast<unsigned long>(entry.type),
+			static_cast<unsigned long>(entry.protect));
+		logger->Write(line, true);
+	}
+}
+
 static ULONGLONG FileTimeToMilliseconds(const FILETIME& value)
 {
 	ULARGE_INTEGER time = {};
@@ -1851,6 +1913,9 @@ static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 			| PROCESS_VM_READ | PROCESS_VM_WRITE | SYNCHRONIZE, FALSE, processId);
 		const SweepListResult sweep = SweepListView(list, stride, delayMilliseconds,
 			targetProcess, directory, inventory, logger);
+		// The address space is at this folder's peak here, which is the state the
+		// Phase 0 measurement needs to attribute.
+		WriteMemoryMapSummary(targetProcess, logger);
 		if( targetProcess ) ::CloseHandle(targetProcess);
 		if( sweep.timeout )
 		{
@@ -2347,7 +2412,10 @@ int _tmain(int argc, _TCHAR* argv[])
 					if( finalWindow ) ::PostMessage(finalWindow, WM_CLOSE, 0, 0);
 					if( sweepLogger ) sweepLogger->Write(L"sweep_close_requested", true);
 					if( watchdog ) watchdog->Stop();
-					if( ::WaitForSingleObject(pInfo.hProcess, 5000) != WAIT_OBJECT_0 )
+					// Leeyes can need several seconds to persist a large thumbnail
+					// cache on close; a short wait terminated the child before the
+					// DLL's detach-time summary could be written.
+					if( ::WaitForSingleObject(pInfo.hProcess, 30000) != WAIT_OBJECT_0 )
 					{
 						if( sweepLogger ) sweepLogger->Write(L"sweep_child_exit_timeout", true);
 						::TerminateProcess(pInfo.hProcess, 3);
