@@ -91,6 +91,8 @@ function Write-Manifest([string]$file, [hashtable]$map) {
     foreach ($key in $order) { if ($map.ContainsKey($key)) { $lines.Add("$key=$($map[$key])") } }
     $temp = "$file.tmp"
     Set-Content -LiteralPath $temp -Value $lines -Encoding UTF8
+    # 失敗時に古い内容が残らないよう、置き換え前に消しておく。
+    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
     Move-Item -LiteralPath $temp -Destination $file -Force
 }
 
@@ -225,6 +227,7 @@ if ($info.IsLaa) {
         $backupInfo = Read-PeInfo $backupBytes
         if (-not $backupInfo.IsLaa -and
             (Test-SameExceptLaa $originalBytes $backupBytes $backupInfo.CharsOffset)) {
+            if ($WhatIf) { 'WhatIf: 記録を作り直しません'; exit 0 }
             Write-Manifest $manifestPath @{
                 tool = $ToolVersion
                 target = $target
@@ -238,6 +241,8 @@ if ($info.IsLaa) {
                 applied_at = (Get-Date).ToString('o')
             }
             "  記録ファイルを作り直しました: $manifestPath"
+        } else {
+            Write-Warning '記録ファイルを作り直せませんでした（バックアップが現在のファイルと一致しません）。'
         }
     }
     exit 0

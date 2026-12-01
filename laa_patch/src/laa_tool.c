@@ -91,6 +91,16 @@ static PeInfo ParsePe(const BYTE* data, DWORD size)
         info.error = L"実行ファイルの形式が不正です。";
         return info;
     }
+    const WORD optionalSize = *(const WORD*)(pe + 20);
+    const WORD sectionCount = *(const WORD*)(pe + 6);
+    // PE32 の Optional Header は最低 96 バイト。宣言された大きさがファイル内に
+    // 収まっていることも確認する（壊れたヘッダで読み進めない）。
+    if (sectionCount < 1 || optionalSize < 96 ||
+        (DWORD)peOffset + 24 + optionalSize > size)
+    {
+        info.error = L"実行ファイルの形式が不正です。";
+        return info;
+    }
     info.valid = TRUE;
     info.is32bit = (*(const WORD*)(pe + 4) == MACHINE_I386);
     info.isPe32 = (*(const WORD*)(pe + 24) == MAGIC_PE32);
@@ -324,7 +334,15 @@ static int ApplyPatch(const wchar_t* target)
     // 別のファイルのバックアップが残っている場合は取り違えを防ぐため確認する。
     BYTE* existingBackup = NULL;
     DWORD backupSize = 0;
-    if (ReadWholeFile(backupPath, &existingBackup, &backupSize))
+    if (GetFileAttributesW(backupPath) != INVALID_FILE_ATTRIBUTES &&
+        !ReadWholeFile(backupPath, &existingBackup, &backupSize))
+    {
+        free(patched); free(original);
+        ShowError(L"既存のバックアップを読み込めませんでした。\n"
+                  L"上書きを避けるため中止しました。\n\n%s", backupPath);
+        return 1;
+    }
+    if (existingBackup != NULL)
     {
         BOOL same = (backupSize == size) && (memcmp(existingBackup, original, size) == 0);
         free(existingBackup);

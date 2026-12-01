@@ -286,7 +286,7 @@ void BuildModuleMap()
 		++count;
 		table[insert].base = info.lpBaseOfDll;
 		table[insert].size = info.SizeOfImage;
-		strcpy_s( table[insert].name, baseName );
+		strncpy_s( table[insert].name, _countof( table[insert].name ), baseName, _TRUNCATE );
 	}
 	gModuleCounts[target] = count;
 	::InterlockedExchange( &gActiveModuleSet, target );
@@ -316,7 +316,7 @@ const char* ModuleNameForAddress( void* address, uintptr_t* base, char* nameBuff
 			if( target >= start && target < start + table[index].size )
 			{
 				if( base ) *base = start;
-				strcpy_s( nameBuffer, nameBufferSize, table[index].name );
+				strncpy_s( nameBuffer, nameBufferSize, table[index].name, _TRUNCATE );
 				::ReleaseSRWLockShared( &gModuleLock );
 				return nameBuffer;
 			}
@@ -567,7 +567,7 @@ typedef PVOID ( NTAPI* RtlAllocateHeapFn )( PVOID, ULONG, SIZE_T );
 // RtlFreeHeap returns BOOLEAN, but the patched entry point is also called as the
 // Win32 HeapFree (BOOL).  Return a cleared 32bit value so a caller testing the
 // full register sees a consistent result.
-typedef ULONG ( NTAPI* RtlFreeHeapFn )( PVOID, ULONG, PVOID );
+typedef BOOLEAN ( NTAPI* RtlFreeHeapFn )( PVOID, ULONG, PVOID );
 
 RtlAllocateHeapFn gOriginalRtlAllocateHeap = nullptr;
 RtlFreeHeapFn gOriginalRtlFreeHeap = nullptr;
@@ -681,9 +681,9 @@ ULONG NTAPI RtlFreeHeapHook( PVOID heap, ULONG flags, PVOID memory )
 {
 	RtlFreeHeapFn original = gOriginalRtlFreeHeap;
 	if( !original ) { ::SetLastError( ERROR_INVALID_PARAMETER ); return 0; }
-	// RtlFreeHeap は BOOLEAN を AL にだけ返すため、上位ビットは保証されない。
-	const ULONG raw = original( heap, flags, memory );
-	const ULONG result = ( raw & 0xFFu ) ? 1u : 0u;
+	// RtlFreeHeap は BOOLEAN (AL) を返す。呼び出し元は HeapFree (BOOL) として
+	// EAX 全体を見るため、0/1 に正規化して返す。
+	const ULONG result = ( original( heap, flags, memory ) != FALSE ) ? 1u : 0u;
 	const DWORD lastError = ::GetLastError();
 	if( !InsideProbeLog() )
 	{
@@ -764,13 +764,21 @@ void* ResolveExport( const char* dll, const char* name )
 	return reinterpret_cast<void*>( ::GetProcAddress( module, name ) );
 }
 
-void* InstallOneHook( const char* name, void* hook )
+// Installs one hook.  `bootstrapOut` receives an entry that is NOT the patched
+// one, so a call arriving while the hook table is being updated cannot re-enter
+// the hook.  When both exports resolve to the same address there is no such
+// entry, so the hook is not installed at all.
+void* InstallOneHook( const char* name, void* hook, void** bootstrapOut )
 {
-	void* target = ResolveExport( "kernel32.dll", name );
-	void* trampoline = target ? LeeyesInternalCreateHook( target, hook ) : nullptr;
-	if( trampoline ) return trampoline;
-	target = ResolveExport( "kernelbase.dll", name );
-	return target ? LeeyesInternalCreateHook( target, hook ) : nullptr;
+	if( bootstrapOut ) *bootstrapOut = nullptr;
+	void* kernel32Target = ResolveExport( "kernel32.dll", name );
+	void* kernelbaseTarget = ResolveExport( "kernelbase.dll", name );
+	void* target = kernel32Target ? kernel32Target : kernelbaseTarget;
+	if( !target ) return nullptr;
+	void* other = ( target == kernel32Target ) ? kernelbaseTarget : kernel32Target;
+	if( other == target ) other = nullptr;
+	if( bootstrapOut ) *bootstrapOut = other;
+	return LeeyesInternalCreateHook( target, hook );
 }
 
 } // namespace
@@ -804,13 +812,14 @@ bool InstallAllocProbe()
 	}
 	// Pre-set the pass-through targets so a call landing in the hook while the
 	// hook table is still being updated cannot recurse into the patched entry.
-	gOriginalVirtualAlloc = gBootstrapVirtualAlloc;
-	gOriginalVirtualFree = gBootstrapVirtualFree;
+	// The pre-set entry must be the *other* export (never the patched address).
+	void* allocBootstrap = nullptr;
+	void* freeBootstrap = nullptr;
 	void* allocTrampoline = InstallOneHook( "VirtualAlloc",
-		reinterpret_cast<void*>( &VirtualAllocHook ) );
+		reinterpret_cast<void*>( &VirtualAllocHook ), &allocBootstrap );
 	void* freeTrampoline = InstallOneHook( "VirtualFree",
-		reinterpret_cast<void*>( &VirtualFreeHook ) );
-	if( !allocTrampoline || !freeTrampoline )
+		reinterpret_cast<void*>( &VirtualFreeHook ), &freeBootstrap );
+	if( !allocTrampoline || !freeTrampoline || !allocBootstrap || !freeBootstrap )
 	{
 		// 片方だけ残ると「失敗したのに計測している」状態になるため、両方外す。
 		if( allocTrampoline )
@@ -820,9 +829,12 @@ bool InstallAllocProbe()
 		gOriginalVirtualAlloc = nullptr;
 		gOriginalVirtualFree = nullptr;
 		::InterlockedExchange( &gInstalled, 0 );
-		StartupDiagnosticLog( "alloc_probe_failed", "hook_install_failed (rolled back)" );
+		StartupDiagnosticLog( "alloc_probe_failed",
+			"hook_install_failed or no unpatched passthrough entry (rolled back)" );
 		return false;
 	}
+	gBootstrapVirtualAlloc = reinterpret_cast<VirtualAllocFn>( allocBootstrap );
+	gBootstrapVirtualFree = reinterpret_cast<VirtualFreeFn>( freeBootstrap );
 	gOriginalVirtualAlloc = reinterpret_cast<VirtualAllocFn>( allocTrampoline );
 	gOriginalVirtualFree = reinterpret_cast<VirtualFreeFn>( freeTrampoline );
 	char path[MAX_PATH * 2] = {};
