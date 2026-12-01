@@ -764,21 +764,24 @@ void* ResolveExport( const char* dll, const char* name )
 	return reinterpret_cast<void*>( ::GetProcAddress( module, name ) );
 }
 
-// Installs one hook.  `bootstrapOut` receives an entry that is NOT the patched
-// one, so a call arriving while the hook table is being updated cannot re-enter
-// the hook.  When both exports resolve to the same address there is no such
-// entry, so the hook is not installed at all.
-void* InstallOneHook( const char* name, void* hook, void** bootstrapOut )
+// Chooses the entry to patch (`targetOut`) and an entry that stays unpatched
+// (`bootstrapOut`), so a call arriving while the hook table is being updated can
+// never re-enter the hook.  Returns false when no distinct unpatched entry
+// exists; the caller must then not install the hook at all.
+bool ResolveHookEntry( const char* name, void** targetOut, void** bootstrapOut )
 {
-	if( bootstrapOut ) *bootstrapOut = nullptr;
-	void* kernel32Target = ResolveExport( "kernel32.dll", name );
-	void* kernelbaseTarget = ResolveExport( "kernelbase.dll", name );
-	void* target = kernel32Target ? kernel32Target : kernelbaseTarget;
-	if( !target ) return nullptr;
-	void* other = ( target == kernel32Target ) ? kernelbaseTarget : kernel32Target;
-	if( other == target ) other = nullptr;
-	if( bootstrapOut ) *bootstrapOut = other;
-	return LeeyesInternalCreateHook( target, hook );
+	if( !targetOut || !bootstrapOut ) return false;
+	*targetOut = nullptr;
+	*bootstrapOut = nullptr;
+	void* kernel32Export = ResolveExport( "kernel32.dll", name );
+	void* kernelbaseExport = ResolveExport( "kernelbase.dll", name );
+	void* target = kernel32Export ? kernel32Export : kernelbaseExport;
+	if( !target ) return false;
+	void* other = ( target == kernel32Export ) ? kernelbaseExport : kernel32Export;
+	if( !other || other == target ) return false;
+	*targetOut = target;
+	*bootstrapOut = other;
+	return true;
 }
 
 } // namespace
@@ -794,32 +797,30 @@ bool InstallAllocProbe()
 		StartupDiagnosticLog( "alloc_probe_disabled", "AllocProbe=0" );
 		return false;
 	}
-	gBootstrapVirtualAlloc = reinterpret_cast<VirtualAllocFn>(
-		ResolveExport( "kernelbase.dll", "VirtualAlloc" ) );
-	if( !gBootstrapVirtualAlloc )
-		gBootstrapVirtualAlloc = reinterpret_cast<VirtualAllocFn>(
-			ResolveExport( "kernel32.dll", "VirtualAlloc" ) );
-	gBootstrapVirtualFree = reinterpret_cast<VirtualFreeFn>(
-		ResolveExport( "kernelbase.dll", "VirtualFree" ) );
-	if( !gBootstrapVirtualFree )
-		gBootstrapVirtualFree = reinterpret_cast<VirtualFreeFn>(
-			ResolveExport( "kernel32.dll", "VirtualFree" ) );
-	if( !gBootstrapVirtualAlloc || !gBootstrapVirtualFree )
-	{
-		::InterlockedExchange( &gInstalled, 0 );
-		StartupDiagnosticLog( "alloc_probe_failed", "bootstrap_export_missing" );
-		return false;
-	}
-	// Pre-set the pass-through targets so a call landing in the hook while the
-	// hook table is still being updated cannot recurse into the patched entry.
-	// The pre-set entry must be the *other* export (never the patched address).
+	// パッチ対象とパススルー先（未パッチの入口）を先に決める。両方が同一アドレスの
+	// 環境では安全なパススルー先が無いので、フックを導入しない。
+	void* allocTarget = nullptr;
+	void* freeTarget = nullptr;
 	void* allocBootstrap = nullptr;
 	void* freeBootstrap = nullptr;
-	void* allocTrampoline = InstallOneHook( "VirtualAlloc",
-		reinterpret_cast<void*>( &VirtualAllocHook ), &allocBootstrap );
-	void* freeTrampoline = InstallOneHook( "VirtualFree",
-		reinterpret_cast<void*>( &VirtualFreeHook ), &freeBootstrap );
-	if( !allocTrampoline || !freeTrampoline || !allocBootstrap || !freeBootstrap )
+	if( !ResolveHookEntry( "VirtualAlloc", &allocTarget, &allocBootstrap )
+		|| !ResolveHookEntry( "VirtualFree", &freeTarget, &freeBootstrap ) )
+	{
+		::InterlockedExchange( &gInstalled, 0 );
+		StartupDiagnosticLog( "alloc_probe_failed", "no_unpatched_passthrough_entry" );
+		return false;
+	}
+	// パッチする前にパススルー先を公開する（設置中の別スレッド呼び出しで再帰しない）。
+	gBootstrapVirtualAlloc = reinterpret_cast<VirtualAllocFn>( allocBootstrap );
+	gBootstrapVirtualFree = reinterpret_cast<VirtualFreeFn>( freeBootstrap );
+	gOriginalVirtualAlloc = gBootstrapVirtualAlloc;
+	gOriginalVirtualFree = gBootstrapVirtualFree;
+
+	void* allocTrampoline = LeeyesInternalCreateHook( allocTarget,
+		reinterpret_cast<void*>( &VirtualAllocHook ) );
+	void* freeTrampoline = LeeyesInternalCreateHook( freeTarget,
+		reinterpret_cast<void*>( &VirtualFreeHook ) );
+	if( !allocTrampoline || !freeTrampoline )
 	{
 		// 片方だけ残ると「失敗したのに計測している」状態になるため、両方外す。
 		if( allocTrampoline )
@@ -829,12 +830,9 @@ bool InstallAllocProbe()
 		gOriginalVirtualAlloc = nullptr;
 		gOriginalVirtualFree = nullptr;
 		::InterlockedExchange( &gInstalled, 0 );
-		StartupDiagnosticLog( "alloc_probe_failed",
-			"hook_install_failed or no unpatched passthrough entry (rolled back)" );
+		StartupDiagnosticLog( "alloc_probe_failed", "hook_install_failed (rolled back)" );
 		return false;
 	}
-	gBootstrapVirtualAlloc = reinterpret_cast<VirtualAllocFn>( allocBootstrap );
-	gBootstrapVirtualFree = reinterpret_cast<VirtualFreeFn>( freeBootstrap );
 	gOriginalVirtualAlloc = reinterpret_cast<VirtualAllocFn>( allocTrampoline );
 	gOriginalVirtualFree = reinterpret_cast<VirtualFreeFn>( freeTrampoline );
 	char path[MAX_PATH * 2] = {};
