@@ -80,7 +80,7 @@ static PeInfo ParsePe(const BYTE* data, DWORD size)
     if (size < 0x40) { info.error = L"ファイルが小さすぎます。"; return info; }
     if (data[0] != 'M' || data[1] != 'Z') { info.error = L"実行ファイル (MZ) ではありません。"; return info; }
     LONG peOffset = *(const LONG*)(data + 0x3C);
-    if (peOffset < 0x40 || (DWORD)peOffset + 24 > size)
+    if (peOffset < 0x40 || (DWORD)peOffset + 26 > size)
     {
         info.error = L"実行ファイルの形式が不正です。";
         return info;
@@ -171,17 +171,21 @@ static BOOL AskWarning(const wchar_t* text)
 
 // ツールと同じフォルダ、または 1 つ上（laa_patch フォルダの中に置いた場合）の
 // Leeyes.exe を対象にする。引数でファイルを渡した場合はそれを使う。
+// Resolves an existing file to an absolute path.
+static BOOL ResolveFile(const wchar_t* path, wchar_t* out, size_t count)
+{
+    DWORD attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+    return GetFullPathNameW(path, (DWORD)count, out, NULL) != 0;
+}
+
+// Chooses the target.  An explicit path must be usable: if it is missing or a
+// directory we fail instead of silently falling back to a different Leeyes.exe.
 static BOOL FindTarget(wchar_t* out, size_t count, int argc, wchar_t** argv)
 {
     if (argc >= 2 && argv[1] && argv[1][0])
-    {
-        DWORD attributes = GetFileAttributesW(argv[1]);
-        if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
-        {
-            wcsncpy_s(out, count, argv[1], _TRUNCATE);
-            return TRUE;
-        }
-    }
+        return ResolveFile(argv[1], out, count);
+
     wchar_t module[MAX_PATH];
     if (!GetModuleFileNameW(NULL, module, MAX_PATH)) return FALSE;
     wchar_t* slash = wcsrchr(module, L'\\');
@@ -189,17 +193,9 @@ static BOOL FindTarget(wchar_t* out, size_t count, int argc, wchar_t** argv)
 
     wchar_t candidate[MAX_PATH];
     swprintf_s(candidate, _countof(candidate), L"%s\\Leeyes.exe", module);
-    if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES)
-    {
-        wcsncpy_s(out, count, candidate, _TRUNCATE);
-        return TRUE;
-    }
+    if (ResolveFile(candidate, out, count)) return TRUE;
     swprintf_s(candidate, _countof(candidate), L"%s\\..\\Leeyes.exe", module);
-    if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES)
-    {
-        if (GetFullPathNameW(candidate, (DWORD)count, out, NULL) != 0) return TRUE;
-    }
-    return FALSE;
+    return ResolveFile(candidate, out, count);
 }
 
 static BOOL WriteManifest(const wchar_t* target, DWORD size,
@@ -406,9 +402,17 @@ static int ApplyPatch(const wchar_t* target)
             Sha256Hex(after, afterSize, backupHash, 65);
             free(after);
         }
-        WriteManifest(target, size, originalHash, info.characteristics,
-            patchedHash, newChars, backupPath, backupHash);
+        const BOOL manifestWritten = WriteManifest(target, size, originalHash,
+            info.characteristics, patchedHash, newChars, backupPath, backupHash);
         free(patched); free(original);
+        if (!manifestWritten)
+        {
+            Notify(L"設定は変更しましたが、記録ファイル (leeyes_laa_patch.txt) を\n"
+                L"作成できませんでした。\n\n"
+                L"変更前のファイルは Leeyes.exe.laa-backup に残っています。\n"
+                L"「元に戻す」もこのバックアップから実行できます。");
+            return 0;
+        }
         Notify(L"設定を変更しました。\n\n"
             L"次回 Leeyes を起動したときから、使えるメモリの上限が約 4GB になります。\n"
             L"元に戻すときは、このツールをもう一度実行して「元に戻す」を選んでください。");
@@ -418,11 +422,20 @@ static int ApplyPatch(const wchar_t* target)
     if (after) free(after);
     wchar_t rollback[MAX_PATH];
     JoinPath(rollback, MAX_PATH, target, TEMP_SUFFIX);
-    CopyFileW(backupPath, rollback, FALSE);
-    ReplaceFileW(target, rollback, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL);
+    BOOL restored = CopyFileW(backupPath, rollback, FALSE);
+    if (restored) restored = ReplaceFileW(target, rollback, NULL,
+        REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL) != FALSE;
     DeleteFileW(rollback);
     free(patched); free(original);
-    ShowError(L"変更後の確認に失敗したため、元に戻しました。\n\n%s", target);
+    if (restored)
+    {
+        ShowError(L"変更後の確認に失敗したため、元に戻しました。\n\n%s", target);
+    }
+    else
+    {
+        ShowError(L"変更後の確認に失敗し、自動で元に戻すことにも失敗しました。\n"
+                  L"次のファイルから手動で戻してください:\n%s", backupPath);
+    }
     return 1;
 }
 
@@ -471,13 +484,32 @@ static int RevertPatch(const wchar_t* target)
         return 0;
     }
 
-    if (!Ask(L"設定を元に戻します。\n\n"
-            L"（使えるメモリの上限が約 2GB に戻ります）\n\n"
-            L"元に戻しますか？"))
+    // 現在のファイルが「このバックアップから LAA ビットだけを変えたもの」でなければ、
+    // 別のバージョンを上書きしないよう中止する。
+    if (currentSize != backupSize || !currentInfo.valid || !currentInfo.laa)
     {
         free(current); free(backup);
-        return 0;
+        ShowError(L"この Leeyes.exe は、このツールで変更したものではありません。\n"
+                  L"上書きを避けるため中止しました。\n\n%s", backupPath);
+        return 1;
     }
+    {
+        BOOL sameExceptFlag = TRUE;
+        for (DWORD index = 0; index < currentSize; ++index)
+        {
+            if (index == backupInfo.charsOffset || index == backupInfo.charsOffset + 1) continue;
+            if (current[index] != backup[index]) { sameExceptFlag = FALSE; break; }
+        }
+        if (!sameExceptFlag)
+        {
+            free(current); free(backup);
+            ShowError(L"現在の Leeyes.exe はバックアップと内容が異なります\n"
+                      L"（このツールで変更したものではない可能性があります）。\n"
+                      L"上書きを避けるため中止しました。\n\n%s", target);
+            return 1;
+        }
+    }
+
 
     wchar_t tempPath[MAX_PATH];
     JoinPath(tempPath, MAX_PATH, target, TEMP_SUFFIX);

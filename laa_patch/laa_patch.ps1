@@ -94,6 +94,16 @@ function Write-Manifest([string]$file, [hashtable]$map) {
     Move-Item -LiteralPath $temp -Destination $file -Force
 }
 
+# LAA ビットの2バイト以外が同一かを確認する（別バージョンの取り違え防止）。
+function Test-SameExceptLaa([byte[]]$a, [byte[]]$b, [int]$charsOffset) {
+    if ($a.Length -ne $b.Length) { return $false }
+    for ($i = 0; $i -lt $a.Length; $i++) {
+        if ($i -eq $charsOffset -or $i -eq ($charsOffset + 1)) { continue }
+        if ($a[$i] -ne $b[$i]) { return $false }
+    }
+    return $true
+}
+
 function Compare-Bytes([byte[]]$a, [byte[]]$b, [int]$ignoreOffset) {
     if ($a.Length -ne $b.Length) { return -1 }
     for ($i = 0; $i -lt $a.Length; $i++) {
@@ -132,9 +142,13 @@ if ($Revert) {
 
     $manifest = Read-Manifest $manifestPath
     if (-not $manifest) {
-        # 回復経路: マニフェストが無い/壊れていても、バックアップがこのファイルの
-        # 元の内容（LAA なし）であれば復元できる。復元後にマニフェストを作り直す。
-        Write-Warning "マニフェストがありません（$manifestPath）。バックアップから状態を確認して復元します。"
+        # 回復経路: マニフェストが無い/壊れていても、バックアップが「現在のファイルから
+        # LAA ビットだけを変えたもの」であることをバイト単位で確認してから復元する。
+        Write-Warning "マニフェストがありません（$manifestPath）。バックアップと照合して復元します。"
+        $backupInfo = Read-PeInfo ([System.IO.File]::ReadAllBytes($backup))
+        if (-not (Test-SameExceptLaa $currentBytes ([System.IO.File]::ReadAllBytes($backup)) $backupInfo.CharsOffset)) {
+            throw "バックアップが現在のファイルと一致しません（別のバージョンの可能性）。中止しました。"
+        }
         $manifest = @{
             original_sha256 = $backupHash
             patched_sha256  = $currentHash
@@ -207,8 +221,10 @@ if ($info.IsLaa) {
     "  characteristics=0x$($info.Characteristics.ToString('X4')) LAA=true"
     if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $manifestPath)) {
         $backupHash = Get-FileSha256 $backup
-        $backupInfo = Read-PeInfo ([System.IO.File]::ReadAllBytes($backup))
-        if (-not $backupInfo.IsLaa) {
+        $backupBytes = [System.IO.File]::ReadAllBytes($backup)
+        $backupInfo = Read-PeInfo $backupBytes
+        if (-not $backupInfo.IsLaa -and
+            (Test-SameExceptLaa $originalBytes $backupBytes $backupInfo.CharsOffset)) {
             Write-Manifest $manifestPath @{
                 tool = $ToolVersion
                 target = $target

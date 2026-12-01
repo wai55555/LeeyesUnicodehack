@@ -11,7 +11,7 @@ FILESUBTYPE     VFT2_UNKNOWN
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "04110301"
+        BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "LeeyesUnicodeHack"
             VALUE "FileDescription",  "Leeyes Large Address Aware helper"

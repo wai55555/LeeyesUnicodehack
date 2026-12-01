@@ -2,9 +2,12 @@
 
 // Phase 0 diagnostic: allocation-size histogram for VirtualAlloc/VirtualFree
 // (AllocProbe=1) and, opt-in, RtlAllocateHeap/RtlFreeHeap (AllocProbeHeap=1).
-// The hot path only touches atomics.  File output is bounded: the first N failed
-// allocations, progress snapshots (one per 256 MB of VirtualAlloc bytes, each of
-// which opens the log and scans the address space), and the unload summary.
+// The hot path is atomics plus, for large VirtualAlloc requests, a sampled stack
+// capture (one in 32) written into a fixed-size table without locking; a reader
+// may therefore observe a partially filled entry when it runs concurrently.
+// File output is bounded: the first N failed allocations, progress snapshots
+// (one per 256 MB of VirtualAlloc bytes or 512 MB of heap bytes; the first few
+// also carry the sampled call sites), and the unload summary.
 //
 // Debug diagnostic builds only (UNICODEHACK_ALLOC_PROBE=1).  Release builds keep
 // the same call sites but the functions are empty stubs.

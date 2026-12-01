@@ -681,7 +681,9 @@ ULONG NTAPI RtlFreeHeapHook( PVOID heap, ULONG flags, PVOID memory )
 {
 	RtlFreeHeapFn original = gOriginalRtlFreeHeap;
 	if( !original ) { ::SetLastError( ERROR_INVALID_PARAMETER ); return 0; }
-	const ULONG result = original( heap, flags, memory ) ? 1u : 0u;
+	// RtlFreeHeap は BOOLEAN を AL にだけ返すため、上位ビットは保証されない。
+	const ULONG raw = original( heap, flags, memory );
+	const ULONG result = ( raw & 0xFFu ) ? 1u : 0u;
 	const DWORD lastError = ::GetLastError();
 	if( !InsideProbeLog() )
 	{
