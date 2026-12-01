@@ -6,7 +6,6 @@
 #include "target_resolver.h"
 #include "trace_buffer.h"
 #include "tree_notification_batch.h"
-#include "va_arena.h"
 
 #include <atomic>
 #include <stdio.h>
@@ -73,11 +72,11 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
-	// Phase 1 PoC (default off).  The arena is reserved before anything leaks
-	// Fragmentation into the address space; both modules read inject_dll.ini and
-	// install nothing when their setting is 0.  They log their own start
-	// diagnostic lines (va_arena_* / alloc_probe_*).
-	InstallVaArena();
+	// Phase 0 measurement (default off, Debug only).  Reads inject_dll.ini and
+	// installs nothing when AllocProbe=0.
+	// The Phase 1 VA arena is disabled: the measured failure was a 3 MB
+	// HeapAlloc, not a VirtualAlloc, so the arena never applied
+	// (va_arena.h keeps the record and the reason).
 	InstallAllocProbe();
 	const bool traceEnabled = ReadTraceSetting();
 	const bool batchEnabled = ReadInternalSetting("FileMoveBatch", 1) != 0;

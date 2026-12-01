@@ -1,3 +1,6 @@
+// 無効化（2026-12-01）。設計・実測結果と無効化の理由は va_arena.h の先頭コメントを参照。
+// ファイルは削除せず記録として残す。コンパイル対象からも外してある（inject_dll.vcxproj）。
+#if 0
 // Phase 1 PoC: contiguous VA arena for large allocations.
 //
 // Why: the large-list failure is "VA used 2.1 GB, largest free block 360 KB".
@@ -551,3 +554,5 @@ void VaArenaAppendFailureSummary( FILE* log )
 }
 
 } // namespace LeeyesInternal
+
+#endif  // 0
