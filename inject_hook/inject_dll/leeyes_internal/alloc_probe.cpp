@@ -421,6 +421,146 @@ BOOL WINAPI VirtualFreeHook( LPVOID address, SIZE_T size, DWORD freeType )
 	return result;
 }
 
+// ---------------------------------------------------------------------------
+// Heap probe.
+//
+// kernel32!HeapAlloc and ntdll!RtlAllocateHeap resolve to the same address on
+// this Windows build, so an NCodeHook-style "patch first, get the trampoline
+// afterwards" install re-enters the hook from the hook table's own allocation.
+// Here the trampoline is built and published *before* the patch is written, so
+// the hook always has an unpatched path to call.
+// ---------------------------------------------------------------------------
+
+typedef PVOID ( NTAPI* RtlAllocateHeapFn )( PVOID, ULONG, SIZE_T );
+typedef BOOLEAN ( NTAPI* RtlFreeHeapFn )( PVOID, ULONG, PVOID );
+
+RtlAllocateHeapFn gOriginalRtlAllocateHeap = nullptr;
+RtlFreeHeapFn gOriginalRtlFreeHeap = nullptr;
+BYTE* gHeapTrampolinePage = nullptr;
+volatile LONG gHeapHookInstalled = 0;
+
+// Returns the number of bytes the 5-byte patch must cover, or -1 when the first
+// instructions are not safe to relocate.
+int ComputePatchOffset( const void* target, int needed )
+{
+	_DecodedInst instructions[16] = {};
+	unsigned int count = 0;
+	if( distorm_decode( 0, reinterpret_cast<const unsigned char*>( target ), 32,
+		Decode32Bits, instructions, 16, &count ) != DECRES_SUCCESS ) return -1;
+	int offset = 0;
+	for( unsigned int index = 0; index < count && offset < needed; ++index )
+	{
+		const char* mnemonic = reinterpret_cast<const char*>( instructions[index].mnemonic.p );
+		if( !mnemonic ) return -1;
+		if( mnemonic[0] == 'J' || strstr( mnemonic, "CALL" ) || strstr( mnemonic, "RET" ) )
+			return -1;
+		offset += static_cast<int>( instructions[index].size );
+	}
+	if( offset < needed || offset > 24 ) return -1;
+	return offset;
+}
+
+// Builds "original prologue + jmp back" in `slot` and patches `target` with
+// "jmp hook".  `*originalOut` is set before the patch, so a call that lands in
+// the hook immediately after the patch still has a working pass-through.
+bool BuildHeapTrampoline( BYTE* slot, void* target, void* hook, void** originalOut )
+{
+	const int offset = ComputePatchOffset( target, 5 );
+	if( offset < 0 ) return false;
+	memcpy( slot, target, static_cast<size_t>( offset ) );
+	BYTE* jumpBack = slot + offset;
+	jumpBack[0] = 0xE9;
+	*reinterpret_cast<int*>( jumpBack + 1 ) = static_cast<int>(
+		reinterpret_cast<BYTE*>( target ) + offset - ( jumpBack + 5 ) );
+	::FlushInstructionCache( ::GetCurrentProcess(), slot, static_cast<SIZE_T>( offset + 5 ) );
+	*originalOut = slot;
+
+	DWORD oldProtect = 0;
+	if( !::VirtualProtect( target, 8, PAGE_EXECUTE_READWRITE, &oldProtect ) ) return false;
+	BYTE patch[5] = { 0xE9, 0, 0, 0, 0 };
+	*reinterpret_cast<int*>( patch + 1 ) = static_cast<int>(
+		reinterpret_cast<BYTE*>( hook ) - ( reinterpret_cast<BYTE*>( target ) + 5 ) );
+	memcpy( target, patch, sizeof( patch ) );
+	DWORD ignored = 0;
+	::VirtualProtect( target, 8, oldProtect, &ignored );
+	::FlushInstructionCache( ::GetCurrentProcess(), target, sizeof( patch ) );
+	return true;
+}
+
+PVOID NTAPI RtlAllocateHeapHook( PVOID heap, ULONG flags, SIZE_T size )
+{
+	RtlAllocateHeapFn original = gOriginalRtlAllocateHeap;
+	if( !original )
+	{
+		::SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+		return nullptr;
+	}
+	PVOID result = original( heap, flags, size );
+	__try
+	{
+		if( size ) RecordAlloc( ProbeHeapAlloc, size );
+		if( !result && size )
+			RecordFailure( ProbeHeapAlloc, size, ::GetLastError(), flags );
+	}
+	__except( EXCEPTION_EXECUTE_HANDLER )
+	{
+		_InterlockedIncrement( &gProbeExceptions );
+	}
+	return result;
+}
+
+BOOLEAN NTAPI RtlFreeHeapHook( PVOID heap, ULONG flags, PVOID memory )
+{
+	RtlFreeHeapFn original = gOriginalRtlFreeHeap;
+	if( !original ) { ::SetLastError( ERROR_INVALID_PARAMETER ); return FALSE; }
+	BOOLEAN result = original( heap, flags, memory );
+	__try
+	{
+		_InterlockedIncrement( &gApiCalls[ProbeHeapFree] );
+		if( !result && memory )
+			RecordFailure( ProbeHeapFree, 0, ::GetLastError(), flags );
+	}
+	__except( EXCEPTION_EXECUTE_HANDLER )
+	{
+		_InterlockedIncrement( &gProbeExceptions );
+	}
+	return result;
+}
+
+int ReadHeapProbeSetting()
+{
+	if( !gInjectedModule ) return 0;
+	char path[MAX_PATH * 2] = {};
+	if( !::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) ) return 0;
+	char* dot = strrchr( path, '.' );
+	if( !dot ) return 0;
+	strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+	return ::GetPrivateProfileIntA( "InternalHook", "AllocProbeHeap", 0, path );
+}
+
+bool InstallHeapProbe()
+{
+	HMODULE ntdll = ::GetModuleHandleA( "ntdll.dll" );
+	if( !ntdll ) return false;
+	void* allocateTarget = reinterpret_cast<void*>( ::GetProcAddress( ntdll, "RtlAllocateHeap" ) );
+	void* freeTarget = reinterpret_cast<void*>( ::GetProcAddress( ntdll, "RtlFreeHeap" ) );
+	if( !allocateTarget || !freeTarget ) return false;
+	if( !gHeapTrampolinePage )
+	{
+		gHeapTrampolinePage = static_cast<BYTE*>( ::VirtualAlloc( nullptr, 4096,
+			MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE ) );
+		if( !gHeapTrampolinePage ) return false;
+	}
+	if( !BuildHeapTrampoline( gHeapTrampolinePage, allocateTarget,
+		reinterpret_cast<void*>( &RtlAllocateHeapHook ),
+		reinterpret_cast<void**>( &gOriginalRtlAllocateHeap ) ) ) return false;
+	if( !BuildHeapTrampoline( gHeapTrampolinePage + 64, freeTarget,
+		reinterpret_cast<void*>( &RtlFreeHeapHook ),
+		reinterpret_cast<void**>( &gOriginalRtlFreeHeap ) ) ) return false;
+	::InterlockedExchange( &gHeapHookInstalled, 1 );
+	return true;
+}
+
 void* ResolveExport( const char* dll, const char* name )
 {
 	HMODULE module = ::GetModuleHandleA( dll );
@@ -494,9 +634,16 @@ bool InstallAllocProbe()
 			fclose( log );
 		}
 	}
+	if( ReadHeapProbeSetting() != 0 )
+	{
+		const bool heapInstalled = InstallHeapProbe();
+		StartupDiagnosticLog( heapInstalled ? "alloc_probe_heap_installed"
+			: "alloc_probe_heap_failed",
+			heapInstalled ? "RtlAllocateHeap/RtlFreeHeap counters active (own trampoline)"
+				: "heap hooks not installed" );
+	}
 	StartupDiagnosticLog( "alloc_probe_installed",
-		"VirtualAlloc/VirtualFree counters active; heap hooks skipped"
-		" (kernel32!HeapAlloc == ntdll!RtlAllocateHeap)" );
+		"VirtualAlloc/VirtualFree counters active; heap hooks only with AllocProbeHeap=1" );
 	return true;
 #else
 	return false;
