@@ -1,4 +1,7 @@
 ﻿<#
+  ※一般の利用者向けには laa_patch/src の LeeyesLAA.exe（ダブルクリックで使える版）を
+    配布しています。このスクリプトは自動化・保守向けの同等実装です。
+
   Leeyes.exe の LARGE_ADDRESS_AWARE (0x0020) ビットだけを操作するパッチツール。
 
   用途: 32bit の Leeyes が使えるユーザーモードアドレス空間を約 2GB -> 約 4GB にする。
@@ -263,7 +266,7 @@ try {
     if ($afterHash -ne $expectedHash) { throw "SHA-256 が想定と違います: $afterHash" }
     if (Compare-Bytes $originalBytes $afterBytes $info.CharsOffset) { throw 'フラグ以外のバイトが変化しています' }
 } catch {
-    [System.IO.File]::Replace($backup, $target, $null)
+    [System.IO.File]::Replace($backup, $target, [NullString]::Value)
     throw "適用後の検証に失敗したため元に戻しました: $($_.Exception.Message)"
 }
 
