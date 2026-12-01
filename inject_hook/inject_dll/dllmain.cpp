@@ -6475,7 +6475,10 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		::CoUninitialize();
 		break;
 	case DLL_PROCESS_DETACH:
-		LeeyesInternal::ShutdownAllocProbe();
+		// プロセス終了時 (lpReserved != NULL) はローダーロックを保持したままなので、
+		// ファイル入出力を伴う計測サマリは書かない。明示的なアンロード時のみ書く。
+		// 計測値は失敗レコードと進捗スナップショット側に残る。
+		if( lpReserved == nullptr ) LeeyesInternal::ShutdownAllocProbe();
 		#if UNICODEHACK_PLUGIN_DEBUG
 		SusieAM00::StopImagePluginDiagnostics();
 		#endif

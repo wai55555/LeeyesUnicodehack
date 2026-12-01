@@ -491,7 +491,8 @@ static void WriteMemoryMapSummary(HANDLE process, SweepLogger* logger)
 			static_cast<unsigned long long>(entry.size),
 			static_cast<unsigned long>(entry.type),
 			static_cast<unsigned long>(entry.protect));
-		logger->Write(line, true);
+		// 領域行は詳細診断なのでバッファリングに任せる（要約行だけ durable）。
+		logger->Write(line);
 	}
 }
 

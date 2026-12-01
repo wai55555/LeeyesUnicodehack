@@ -77,7 +77,7 @@ function Read-PeInfo([byte[]]$bytes) {
 function Read-Manifest([string]$file) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
     $map = @{}
-    foreach ($line in Get-Content -LiteralPath $file) {
+    foreach ($line in Get-Content -LiteralPath $file -Encoding UTF8) {
         if ($line -match '^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$') { $map[$Matches[1]] = $Matches[2].Trim() }
     }
     if ($map['tool'] -ne $ToolVersion) { return $map }   # 旧形式でも読む（検証で弾く）
@@ -90,7 +90,7 @@ function Write-Manifest([string]$file, [hashtable]$map) {
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($key in $order) { if ($map.ContainsKey($key)) { $lines.Add("$key=$($map[$key])") } }
     $temp = "$file.tmp"
-    Set-Content -LiteralPath $temp -Value $lines -Encoding ASCII
+    Set-Content -LiteralPath $temp -Value $lines -Encoding UTF8
     Move-Item -LiteralPath $temp -Destination $file -Force
 }
 
@@ -132,8 +132,14 @@ if ($Revert) {
 
     $manifest = Read-Manifest $manifestPath
     if (-not $manifest) {
-        if (-not $Force) { throw "マニフェストがありません: $manifestPath （照合できないため中止。-Force で強制可）" }
-        Write-Warning 'マニフェストが無いため、バックアップをそのまま戻します（-Force）'
+        # 回復経路: マニフェストが無い/壊れていても、バックアップがこのファイルの
+        # 元の内容（LAA なし）であれば復元できる。復元後にマニフェストを作り直す。
+        Write-Warning "マニフェストがありません（$manifestPath）。バックアップから状態を確認して復元します。"
+        $manifest = @{
+            original_sha256 = $backupHash
+            patched_sha256  = $currentHash
+            backup_sha256   = $backupHash
+        }
     } else {
         $required = @('original_sha256','patched_sha256','backup_sha256')
         $missing = @($required | Where-Object { -not $manifest[$_] })
@@ -199,6 +205,25 @@ if ($info.IsLaa) {
     "ALREADY PATCHED  path=$target"
     "  sha256=$originalHash"
     "  characteristics=0x$($info.Characteristics.ToString('X4')) LAA=true"
+    if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $manifestPath)) {
+        $backupHash = Get-FileSha256 $backup
+        $backupInfo = Read-PeInfo ([System.IO.File]::ReadAllBytes($backup))
+        if (-not $backupInfo.IsLaa) {
+            Write-Manifest $manifestPath @{
+                tool = $ToolVersion
+                target = $target
+                target_size = $originalBytes.Length
+                original_sha256 = $backupHash
+                original_characteristics = ('0x' + $backupInfo.Characteristics.ToString('X4'))
+                patched_sha256 = $originalHash
+                patched_characteristics = ('0x' + $info.Characteristics.ToString('X4'))
+                backup = $backup
+                backup_sha256 = $backupHash
+                applied_at = (Get-Date).ToString('o')
+            }
+            "  記録ファイルを作り直しました: $manifestPath"
+        }
+    }
     exit 0
 }
 
@@ -285,7 +310,13 @@ $manifest = @{
     backup_sha256           = $backupHash
     applied_at              = (Get-Date).ToString('o')
 }
-Write-Manifest $manifestPath $manifest
+try {
+    Write-Manifest $manifestPath $manifest
+} catch {
+    # パッチ自体は完了しており、バックアップからは戻せる。記録だけが残らない。
+    Write-Warning "パッチは完了しましたが、記録ファイルを書けませんでした: $manifestPath"
+    Write-Warning "-Revert はバックアップから実行できます。"
+}
 
 "PATCH OK"
 "  sha256(after)   = $afterHash"

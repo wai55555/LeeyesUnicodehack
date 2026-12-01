@@ -44,7 +44,7 @@ inline void QueryVaSnapshot( VaSnapshot& snapshot )
 }
 
 // Splits a size into the histogram bins used by the Phase 0 measurements:
-// <64KB, 64-256KB, 256-512KB, 512KB-1MB, 1-2MB, 2-4MB, >4MB.
+// <64KB, 64-256KB, 256-512KB, 512KB-1MB, 1-2MB, [2MB,4MB), 4MB and above.
 inline int AllocSizeBin( unsigned long long size )
 {
 	if( size < 64ull * 1024ull ) return 0;
