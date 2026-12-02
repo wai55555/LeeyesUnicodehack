@@ -5256,6 +5256,9 @@ std::atomic<unsigned long long> gImagePictureFailure(0);
 std::atomic<unsigned long long> gImagePictureInfoCalls(0);
 std::atomic<unsigned long long> gImagePictureInfoSuccess(0);
 std::atomic<unsigned long long> gImagePictureInfoFailure(0);
+std::atomic<unsigned long long> gImageIsSupportedCalls(0);
+std::atomic<unsigned long long> gImageIsSupportedSuccess(0);
+std::atomic<unsigned long long> gImageIsSupportedFailure(0);
 bool gImagePluginSummaryEnabled = false;
 std::atomic<bool> gImagePluginDiagnosticsStop(false);
 HANDLE gImagePluginDiagnosticsThread = nullptr;
@@ -5297,7 +5300,6 @@ void RecordImagePluginCall( ImagePluginCallContext* context, const char* api,
 	const bool summaryEnabled = gImagePluginSummaryEnabled;
 	if( Utility::gDebugLogEnabled || summaryEnabled )
 	{
-		if( Utility::gDebugLogEnabled )
 		{
 			const bool pathCall = (flag & 0x07) == 0 && input != nullptr;
 			std::string path = pathCall ? std::string(input) : std::string("<buffer>");
@@ -5305,6 +5307,13 @@ void RecordImagePluginCall( ImagePluginCallContext* context, const char* api,
 			std::string module = context->moduleName;
 			std::string key = module + "\n" + api + "\n" + path;
 			std::lock_guard<std::mutex> lock(gImagePluginDiagnosticsMutex);
+			// DebugLog 無効時のために上限を設ける（buffer 呼び出しは1件に集約される）。
+			if( gImagePluginPathStats.size() >= 2000
+				&& gImagePluginPathStats.find( key ) == gImagePluginPathStats.end() )
+			{
+				// 記録しない（上限超過）
+			}
+			else {
 			auto& item = gImagePluginPathStats[key];
 			if( item.calls == 0 )
 			{
@@ -5321,6 +5330,7 @@ void RecordImagePluginCall( ImagePluginCallContext* context, const char* api,
 			}
 			if( result == SPI_ALL_RIGHT ) ++item.success;
 			else ++item.failure;
+			}
 		}
 		const bool success = result == SPI_ALL_RIGHT;
 		if( strcmp(api, "GetPicture") == 0 )
@@ -5328,6 +5338,13 @@ void RecordImagePluginCall( ImagePluginCallContext* context, const char* api,
 			++gImagePictureCalls;
 			if( success ) ++gImagePictureSuccess;
 			else ++gImagePictureFailure;
+		}
+		else if( strcmp(api, "GetPictureInfo") != 0 )
+		{
+			// IsSupported など（件数のみ）
+			++gImageIsSupportedCalls;
+			if( success ) ++gImageIsSupportedSuccess;
+			else ++gImageIsSupportedFailure;
 		}
 		else
 		{
@@ -5350,6 +5367,8 @@ void WriteImagePluginDiagnostics()
 		gImagePictureCalls.load(), gImagePictureSuccess.load(), gImagePictureFailure.load());
 	fprintf(log, "picture_info calls=%llu success=%llu failure=%llu\n",
 		gImagePictureInfoCalls.load(), gImagePictureInfoSuccess.load(), gImagePictureInfoFailure.load());
+	fprintf(log, "is_supported calls=%llu success=%llu failure=%llu\n",
+		gImageIsSupportedCalls.load(), gImageIsSupportedSuccess.load(), gImageIsSupportedFailure.load());
 	// PluginSummary=1 だけでも「どの API が・どの Flag で・何回成功/失敗したか」を
 	// 残す（パスそのものは buffer 呼び出しでは <buffer> になるため小さい）。
 	if( Utility::gDebugLogEnabled || gImagePluginSummaryEnabled )
@@ -5754,6 +5773,10 @@ int __stdcall IsSupportedDispatchImpl(ImagePluginCallContext* context, LPSTR Fil
 {
 	auto original = reinterpret_cast<IsSupportedAM00FPtr>(context->original);
 	auto ret = original( Filename, Dw );
+#if UNICODEHACK_PLUGIN_DEBUG
+	// issue #12 の切り分け: 一覧のサムネイル対象になるかは IsSupported で決まる。
+	RecordImagePluginCall(context, "IsSupported", Filename, Dw & 0xFFFFu, ret);
+#endif
 #if UNICODEHACK_PATH_DEBUG
 	{
 		FILE* lf = nullptr;

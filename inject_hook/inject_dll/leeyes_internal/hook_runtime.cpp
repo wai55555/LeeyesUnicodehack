@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <stdio.h>
+#include <stdlib.h>
 
 extern HMODULE gInjectedModule;
 
@@ -72,6 +73,21 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
+	#if UNICODEHACK_PLUGIN_DEBUG
+	// 一時ファイルの作成先を確認するための記録（issue #12 の切り分け）。
+	// プロセスの CWD / TEMP が書き込み可能かを、起動診断に1行残す。
+	{
+		char currentDirectory[MAX_PATH] = {};
+		char tempPath[MAX_PATH] = {};
+		::GetCurrentDirectoryA( MAX_PATH, currentDirectory );
+		::GetTempPathA( MAX_PATH, tempPath );
+		char detail[3 * MAX_PATH] = {};
+		sprintf_s( detail, "cwd=[%s] temp=[%s] tmp_env=[%s]",
+			currentDirectory, tempPath,
+			::getenv( "TMP" ) ? ::getenv( "TMP" ) : "" );
+		StartupDiagnosticLog( "environment", detail );
+	}
+	#endif
 	// Phase 0 measurement (default off, Debug only).  Reads inject_dll.ini and
 	// installs nothing when AllocProbe=0.
 	// The Phase 1 VA arena is disabled: the measured failure was a 3 MB
