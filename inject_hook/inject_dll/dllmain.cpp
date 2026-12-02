@@ -2289,6 +2289,7 @@ HANDLE  WINAPI CreateFileAHook(    __in     LPCSTR lpFileName,
 	std::wstring resolvedWide;
 	bool wideAttempted = false;
 	HANDLE ret = INVALID_HANDLE_VALUE;
+	DWORD originalErrorA = ERROR_SUCCESS;
 	if( hasUnknown || hasExtendedPrefix || hasSyntheticAlias )
 	{
 		resolvedWide = Utility::GetWidePath( pathForWideResolution );
@@ -2302,6 +2303,7 @@ HANDLE  WINAPI CreateFileAHook(    __in     LPCSTR lpFileName,
 	if( !wideAttempted )
 	{
 		ret = originalCreateFileA(lpFileName,dwDesiredAccess, dwShareMode,lpSecurityAttributes,dwCreationDisposition,dwFlagsAndAttributes  ,hTemplateFile   );
+		originalErrorA = ::GetLastError();
 	}
 #if UNICODEHACK_PATH_DEBUG
 	{
@@ -2337,6 +2339,7 @@ HANDLE  WINAPI CreateFileAHook(    __in     LPCSTR lpFileName,
 	#endif
 		ret = Utility::CreateFileWLong(resolvedWide, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 		DWORD lastErr2 = ::GetLastError();
+		originalErrorA = lastErr2;
 	#if UNICODEHACK_PATH_DEBUG
 		{
 			FILE* lf = nullptr;
@@ -2350,7 +2353,7 @@ HANDLE  WINAPI CreateFileAHook(    __in     LPCSTR lpFileName,
 		::SetLastError(lastErr2);
 	}
 #if UNICODEHACK_PLUGIN_DEBUG
-	DWORD failureError = ::GetLastError();
+	DWORD failureError = originalErrorA;
 	if( ret == INVALID_HANDLE_VALUE && ShouldLogFileOpenFailureA(lpFileName, failureError) )
 	{
 		::SetLastError(failureError);
@@ -2639,6 +2642,7 @@ HANDLE  WINAPI CreateFileWHook(    __in     LPCWSTR lpFileName,
 		? Utility::CreateFileWLong(resolved, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
 			dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile)
 		: originalCreateFileW(lpFileName,dwDesiredAccess, dwShareMode,lpSecurityAttributes,dwCreationDisposition,dwFlagsAndAttributes  ,hTemplateFile   );
+	const DWORD originalErrorW = ::GetLastError();
 	if( ret == INVALID_HANDLE_VALUE && lpFileName )
 	{
 		std::wstring collisionPath;
@@ -2659,7 +2663,7 @@ HANDLE  WINAPI CreateFileWHook(    __in     LPCWSTR lpFileName,
 	}
 	#endif
 #if UNICODEHACK_PLUGIN_DEBUG
-	DWORD failureError = ::GetLastError();
+	DWORD failureError = originalErrorW;
 	if( ret == INVALID_HANDLE_VALUE && ShouldLogFileOpenFailureW(lpFileName, failureError) )
 	{
 		::SetLastError(failureError);
@@ -2740,6 +2744,7 @@ HANDLE WINAPI CreateFile2Hook(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD d
 		? CreateFile2ResolvedPath(resolved, dwDesiredAccess, dwShareMode,
 			dwCreationDisposition, pCreateExParams)
 		: originalCreateFile2(lpFileName, dwDesiredAccess, dwShareMode, dwCreationDisposition, pCreateExParams);
+	const DWORD originalError2 = ::GetLastError();
 	if( ret == INVALID_HANDLE_VALUE && lpFileName
 		&& Utility::ResolveWidePathCollision(lpFileName, resolved) )
 		ret = CreateFile2ResolvedPath(resolved, dwDesiredAccess, dwShareMode,
@@ -2757,7 +2762,7 @@ HANDLE WINAPI CreateFile2Hook(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD d
 	}
 	#endif
 #if UNICODEHACK_PLUGIN_DEBUG
-	DWORD failureError = ::GetLastError();
+	DWORD failureError = originalError2;
 	if( ret == INVALID_HANDLE_VALUE && ShouldLogFileOpenFailureW(lpFileName, failureError) )
 	{
 		::SetLastError(failureError);
@@ -5345,7 +5350,9 @@ void WriteImagePluginDiagnostics()
 		gImagePictureCalls.load(), gImagePictureSuccess.load(), gImagePictureFailure.load());
 	fprintf(log, "picture_info calls=%llu success=%llu failure=%llu\n",
 		gImagePictureInfoCalls.load(), gImagePictureInfoSuccess.load(), gImagePictureInfoFailure.load());
-	if( Utility::gDebugLogEnabled )
+	// PluginSummary=1 だけでも「どの API が・どの Flag で・何回成功/失敗したか」を
+	// 残す（パスそのものは buffer 呼び出しでは <buffer> になるため小さい）。
+	if( Utility::gDebugLogEnabled || gImagePluginSummaryEnabled )
 	{
 		std::lock_guard<std::mutex> lock(gImagePluginDiagnosticsMutex);
 		for( const auto& pair : gImagePluginPathStats )
