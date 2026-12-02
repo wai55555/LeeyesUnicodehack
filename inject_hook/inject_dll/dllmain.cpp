@@ -486,10 +486,41 @@ bool IsBestFitConversion( const std::wstring& wide, const std::string& ansi )
 		bool preserveFinalMask = false );
 	
 // Issue #12 Plan A helpers (defined later in this namespace).
+// Display restoration without an ANSI round trip: the drawing code receives the
+// substituted wide name (U+FF0F), so the pair is kept in wide form as well.
+std::map<std::wstring, std::wstring> gSubstitutedWideNames;
+std::mutex gSubstitutedWideMutex;
+
+void RememberSubstitutedWide( const std::wstring& substituted, const std::wstring& original )
+{
+	if( substituted.empty() || original.empty() || substituted == original ) return;
+	std::lock_guard<std::mutex> lock( gSubstitutedWideMutex );
+	gSubstitutedWideNames[substituted] = original;
+	const size_t slash = substituted.find_last_of( L"\\/" );
+	const size_t wideSlash = original.find_last_of( L"\\/" );
+	if( slash != std::wstring::npos && wideSlash != std::wstring::npos )
+		gSubstitutedWideNames[substituted.substr( slash + 1 )] = original.substr( wideSlash + 1 );
+}
+
+bool LookupSubstitutedWide( LPCWSTR text, int length, std::wstring& original )
+{
+	if( !text ) return false;
+	std::wstring key( text, length < 0 ? wcslen( text ) : static_cast<size_t>( length ) );
+	while( !key.empty() && ( key.back() == L' ' || key.back() == L'\0' ) ) key.pop_back();
+	if( key.empty() ) return false;
+	std::lock_guard<std::mutex> lock( gSubstitutedWideMutex );
+	auto found = gSubstitutedWideNames.find( key );
+	if( found == gSubstitutedWideNames.end() ) return false;
+	original = found->second;
+	return true;
+}
+
 bool ReadSubstituteSetting();
 bool HasSubstitutedName( const std::string& ansiPath );
 std::wstring RevertSubstitutedLeaf( const std::wstring& leaf );
 int SubstituteWide( const wchar_t* input, int length, wchar_t* output );
+void RememberSubstitutedWide( const std::wstring& substituted, const std::wstring& original );
+bool LookupSubstitutedWide( LPCWSTR text, int length, std::wstring& original );
 
 std::wstring GetWidePath( std::string Path )
 {
@@ -1739,7 +1770,40 @@ extern "C" void __cdecl LeeyesEnumerationDiagnosticSnapshot(const char* stage, D
 			// back to the original Unicode spelling.
 			std::string ansiName( output, static_cast<size_t>( ret ) - ( inputLength < 0 ? 1u : 0u ) );
 			std::wstring wideName( input, static_cast<size_t>( substitutedLength ) );
-			Utility::RememberLossyDisplayName( ansiName, wideName );
+			// allowBestFit=true keeps the pair even though the ANSI name has no
+			// '?' (the stand-in character is representable), so the drawing hooks
+			// can restore the original spelling for the list.
+			Utility::RememberLossyDisplayName( ansiName, wideName, true );
+			Utility::RememberSubstitutedWide(
+				std::wstring( substituted, static_cast<size_t>( substitutedLength ) ), wideName );
+		#if defined( _DEBUG ) || defined( UNICODEHACK_PLUGIN_DEBUG )
+			{
+				char logPath[MAX_PATH * 2] = {};
+				if( gInjectedModule && ::GetModuleFileNameA( gInjectedModule, logPath, _countof( logPath ) ) )
+				{
+					char* dot = strrchr( logPath, '.' );
+					if( dot && strcpy_s( dot, _countof( logPath ) - static_cast<size_t>( dot - logPath ), "_substitute_map.txt" ) == 0 )
+					{
+						FILE* lf = nullptr;
+						if( fopen_s( &lf, logPath, "a" ) == 0 && lf )
+						{
+							wchar_t points[128] = {};
+							size_t used = 0;
+							for( size_t c = 0; c < wideName.size() && used + 6 < _countof( points ); ++c )
+								if( wideName[c] >= 0x2000 )
+									used += static_cast<size_t>( swprintf_s( points + used,
+										_countof( points ) - used, L"%04X,", static_cast<unsigned>( wideName[c] ) ) );
+							std::wstring lookup;
+							const bool hit = Utility::LookupLossyDisplayName( ansiName.c_str(), -1, lookup, true, true );
+							fprintf( lf, "map ansi_len=%u codepoints=%ls lookup_hit=%d ansi_has_slash=%d\n",
+								static_cast<unsigned>( ansiName.size() ), points, hit ? 1 : 0,
+								ansiName.find_first_of("\\/") != std::string::npos ? 1 : 0 );
+							fclose( lf );
+						}
+					}
+				}
+			}
+		#endif
 		}
 		if( (codePage == 932 || (codePage == CP_ACP && ::GetACP() == 932))
 			&& input && output && ret > 1 )
@@ -3942,12 +4006,50 @@ namespace User32
 			|| Utility::HasBestFitDisplayNames();
 	}
 
+	// Issue #12 Plan A: records that a drawing hook restored the original
+	// spelling for a substituted name, which is the evidence that the list is
+	// rendered with the real character while the internal name stays
+	// representable.  Debug builds only; enabled by the AnsiSubstitute setting.
+	void LogSubstitutedDisplay( const char* hook, const std::wstring& wide )
+	{
+	#if defined( _DEBUG ) || defined( UNICODEHACK_PLUGIN_DEBUG )
+		if( wide.find( L'\x29F8' ) == std::wstring::npos ) return;
+		char path[MAX_PATH * 2] = {};
+		if( !gInjectedModule ) return;
+		if( !::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) ) return;
+		char* dot = strrchr( path, '.' );
+		if( !dot ) return;
+		if( strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ),
+			"_display_substitute.txt" ) != 0 ) return;
+		FILE* log = nullptr;
+		if( fopen_s( &log, path, "a, ccs=UTF-8" ) == 0 && log )
+		{
+			// Log code points, not text: the log file is written through the ANSI
+			// code page, which would turn U+29F8 into U+FF0F and hide the result.
+			wchar_t points[256] = {};
+			size_t used = 0;
+			for( size_t index = 0; index < wide.size() && used + 6 < _countof( points ); ++index )
+			{
+				if( wide[index] < 0x2000 ) continue;
+				used += static_cast<size_t>( swprintf_s( points + used,
+					_countof( points ) - used, L"%04X,", static_cast<unsigned>( wide[index] ) ) );
+			}
+			fwprintf( log, L"display_restore hook=%hS codepoints=%ls\n", hook, points );
+			fclose( log );
+		}
+	#endif
+	}
+
 	bool NeedsLossyDisplayLookup( LPCWSTR text, int length )
 	{
 		if( !text ) return false;
 		size_t count = length < 0 ? wcslen(text) : (size_t)length;
-		return wmemchr( text, L'?', count ) != nullptr
-			|| Utility::HasBestFitDisplayNames();
+		if( wmemchr( text, L'?', count ) != nullptr ) return true;
+		if( Utility::HasBestFitDisplayNames() ) return true;
+		// Plan A keeps the original spelling for representable stand-ins, which do
+		// not contain '?'; make the lookup unconditional so the list is drawn with
+		// the real character regardless of when the mapping was recorded.
+		return Utility::ReadSubstituteSetting();
 	}
 
 	int WINAPI DrawTextAHook(HDC dc, LPCSTR text, int length, LPRECT rect, UINT format)
@@ -3972,11 +4074,14 @@ namespace User32
 			return originalDrawTextW ? originalDrawTextW(dc, text, length, rect, format) : 0;
 		std::wstring wide;
 		bool mapped = Utility::LookupLossyDisplayNameW(text, length, wide, true, true);
+		if( !mapped && Utility::ReadSubstituteSetting() )
+			mapped = Utility::LookupSubstitutedWide( text, length, wide );
 	#if UNICODEHACK_PATH_DEBUG
 		LogDisplayProbeW("DrawTextW", text, length, mapped, wide);
 	#endif
 		if( mapped )
 		{
+			LogSubstitutedDisplay( "DrawTextW", wide );
 			return originalDrawTextW ? originalDrawTextW(dc, wide.c_str(), (int)wide.size(), rect, format)
 				: ::DrawTextW(dc, wide.c_str(), (int)wide.size(), rect, format);
 		}
@@ -4012,6 +4117,8 @@ namespace User32
 			return originalDrawTextExW ? originalDrawTextExW(dc, text, length, rect, format, params) : 0;
 		std::wstring wide;
 		bool mapped = Utility::LookupLossyDisplayNameW(text, length, wide, true, true);
+		if( !mapped && Utility::ReadSubstituteSetting() )
+			mapped = Utility::LookupSubstitutedWide( text, length, wide );
 	#if UNICODEHACK_PATH_DEBUG
 		LogDisplayProbeW("DrawTextExW", text, length, mapped, wide);
 	#endif

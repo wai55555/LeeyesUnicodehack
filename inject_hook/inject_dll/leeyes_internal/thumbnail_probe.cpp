@@ -106,6 +106,67 @@ void LogWindowInventory( std::vector<std::string>& lines )
 	::EnumWindows( &Local::Top, reinterpret_cast<LPARAM>( &lines ) );
 }
 
+// Collects every list-like window that this process owns.  Leeyes keeps the file
+// list (TAcvListView), the archive list (TArchiverListView) and the thumbnail
+// views in separate windows, so the probe must look at all of them: only the
+// window that currently renders thumbnails carries the big (300x205) images.
+struct ListCandidate
+{
+	HWND window;
+	char className[64];
+	bool visible;
+	int width;
+	int height;
+};
+
+int gScannedWindows = 0;
+
+void CollectListWindows( std::vector<ListCandidate>& out )
+{
+	struct Local
+	{
+		static BOOL CALLBACK Collect( HWND window, LPARAM parameter )
+		{
+			std::vector<ListCandidate>* out =
+				reinterpret_cast<std::vector<ListCandidate>*>( parameter );
+			DWORD owner = 0;
+			::GetWindowThreadProcessId( window, &owner );
+			if( owner != ::GetCurrentProcessId() ) return TRUE;
+			++gScannedWindows;
+			char className[64] = {};
+			::GetClassNameA( window, className, _countof( className ) );
+			if( !strstr( className, "List" ) ) return TRUE;
+			RECT rect = {};
+			::GetWindowRect( window, &rect );
+			ListCandidate candidate = {};
+			candidate.window = window;
+			strcpy_s( candidate.className, className );
+			candidate.visible = ::IsWindowVisible( window ) != FALSE;
+			candidate.width = rect.right - rect.left;
+			candidate.height = rect.bottom - rect.top;
+			out->push_back( candidate );
+			return TRUE;
+		}
+	};
+	// Collect the process' top-level windows first, then walk their descendants;
+	// the list windows are children of TMainForm, not top-level windows.
+	struct Root
+	{
+		static BOOL CALLBACK Collect( HWND window, LPARAM parameter )
+		{
+			std::vector<HWND>* roots = reinterpret_cast<std::vector<HWND>*>( parameter );
+			DWORD owner = 0;
+			::GetWindowThreadProcessId( window, &owner );
+			if( owner == ::GetCurrentProcessId() ) roots->push_back( window );
+			return TRUE;
+		}
+	};
+	std::vector<HWND> roots;
+	::EnumWindows( &Root::Collect, reinterpret_cast<LPARAM>( &roots ) );
+	for( HWND root : roots )
+		::EnumChildWindows( root, &Local::Collect, reinterpret_cast<LPARAM>( &out ) );
+}
+
 HWND FindListWindow()
 {
 	// Leeyes' main form is TMainForm and the file list is TAcvListView.
@@ -260,10 +321,9 @@ void WriteProbe( const std::vector<std::string>& lines )
 	::ReleaseSRWLockExclusive( &gFileLock );
 }
 
-void ProbeOnce()
+void ProbeItems( const ListCandidate& candidate, std::vector<std::string>& lines )
 {
-	HWND list = FindListWindow();
-	if( !list ) return;
+	const HWND list = candidate.window;
 	const LRESULT count = ::SendMessageW( list, LVM_GETITEMCOUNT, 0, 0 );
 
 	HIMAGELIST lists[2] = {};
@@ -275,15 +335,27 @@ void ProbeOnce()
 	for( int which = 0; which < 2; ++which )
 		counts[which] = lists[which] ? ::ImageList_GetImageCount( lists[which] ) : 0;
 
-	std::vector<std::string> lines;
-	char line[320] = {};
-	sprintf_s( line, "thumb_probe items=%ld normal=%d/%d small=%d/%d",
-		(long)count, lists[0] ? 1 : 0, counts[0], lists[1] ? 1 : 0, counts[1] );
+	char line[400] = {};
+	sprintf_s( line, "thumb_probe class=%s visible=%d size=%dx%d items=%ld normal=%d/%d small=%d/%d",
+		candidate.className, candidate.visible ? 1 : 0, candidate.width, candidate.height,
+		(long)count, lists[0] ? 1 : 0, counts[0], lists[1] ? 1 : 0 );
 	lines.push_back( line );
+	if( count <= 0 ) return;
 
 	const int limit = count < kMaxItems ? static_cast<int>( count ) : kMaxItems;
 	for( int index = 0; index < limit; ++index )
 	{
+		// The stored item text is the name Leeyes keeps internally; the drawing
+		// hooks restore the real spelling for display, so both are recorded.
+		LVITEMW textItem = {};
+		textItem.mask = LVIF_TEXT;
+		textItem.iItem = index;
+		wchar_t itemText[260] = {};
+		textItem.pszText = itemText;
+		textItem.cchTextMax = _countof( itemText );
+		::SendMessageW( list, LVM_GETITEMTEXTW, index,
+			reinterpret_cast<LPARAM>( &textItem ) );
+
 		LVITEMA item = {};
 		item.mask = LVIF_IMAGE;
 		item.iItem = index;
@@ -305,19 +377,48 @@ void ProbeOnce()
 		if( measured )
 		{
 			sprintf_s( line,
-				"thumb_item index=%d iimage=%d list=%s w=%d h=%d bpp=%d colors=%lu rgb=%lu,%lu,%lu hash=%08lX",
-				index, imageIndex, usedList == 0 ? "normal" : "small",
+				"thumb_item class=%s index=%d iimage=%d list=%s w=%d h=%d bpp=%d colors=%lu rgb=%lu,%lu,%lu hash=%08lX",
+				candidate.className, index, imageIndex, usedList == 0 ? "normal" : "small",
 				signature.width, signature.height, signature.bits, signature.colors,
 				signature.red, signature.green, signature.blue, signature.hash );
 		}
 		else
 		{
 			sprintf_s( line,
-				"thumb_item index=%d iimage=%d list=none w=0 h=0 bpp=0 colors=0 rgb=0,0,0 hash=00000000",
-				index, imageIndex );
+				"thumb_item class=%s index=%d iimage=%d list=none w=0 h=0 bpp=0 colors=0 rgb=0,0,0 hash=00000000",
+				candidate.className, index, imageIndex );
 		}
+		wchar_t points[128] = {};
+		size_t used = 0;
+		for( size_t c = 0; c < wcslen( itemText ) && used + 6 < _countof( points ); ++c )
+		{
+			if( itemText[c] < 0x2000 ) continue;
+			used += static_cast<size_t>( swprintf_s( points + used,
+				_countof( points ) - used, L"%04X,", static_cast<unsigned>( itemText[c] ) ) );
+		}
+		int question = 0;
+		for( size_t c = 0; c < wcslen( itemText ); ++c )
+			if( itemText[c] == L'?' ) ++question;
+		char textLine[320] = {};
+		sprintf_s( textLine, "thumb_text class=%s index=%d text_codepoints=%ls question=%d",
+			candidate.className, index, points, question );
+		lines.push_back( textLine );
 		lines.push_back( line );
 	}
+}
+
+void ProbeOnce()
+{
+	std::vector<ListCandidate> candidates;
+	gScannedWindows = 0;
+	CollectListWindows( candidates );
+	std::vector<std::string> lines;
+	char scanLine[200] = {};
+	sprintf_s( scanLine, "thumb_scan windows=%d lists=%d",
+		gScannedWindows, static_cast<int>( candidates.size() ) );
+	lines.push_back( scanLine );
+	for( const ListCandidate& candidate : candidates )
+		ProbeItems( candidate, lines );
 	WriteProbe( lines );
 }
 
