@@ -30,6 +30,7 @@
 #include <psapi.h>
 #endif
 #include "leeyes_internal/hook_runtime.h"
+#include "leeyes_internal/alloc_probe.h"
 #if UNICODEHACK_PLUGIN_DEBUG
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -5187,6 +5188,14 @@ void LogFailureEventText( const char* api, const char* module, const char* input
 		api ? api : "?", module ? module : "", firstResult, finalResult,
 		(unsigned long)lastError, input ? inputText : "<null>");
 	LogFailureResourceState(log);
+	// Phase 0 diagnostics (no-op unless AllocProbe=1, and Debug only).  Bounded:
+	// only the first failures carry the histogram so a failing run cannot turn
+	// the failure log itself into a workload.
+	static std::atomic<unsigned long> probeSummaryCount(0);
+	if( probeSummaryCount.fetch_add(1, std::memory_order_relaxed) < 32 )
+	{
+		LeeyesInternal::AllocProbeAppendFailureSummary(log);
+	}
 	void* stack[12] = {};
 	USHORT stackCount = ::CaptureStackBackTrace(1, _countof(stack), stack, nullptr);
 	fprintf(log, "stack");
@@ -6466,6 +6475,11 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		::CoUninitialize();
 		break;
 	case DLL_PROCESS_DETACH:
+		// ローダーロックは FreeLibrary でもプロセス終了でも保持される。ここでは
+		// 「プロセス終了時 (lpReserved != NULL) は書き捨ての I/O をしない」という
+		// 判断だけをしている。そのため通常の終了では計測サマリは残らず、値は失敗
+		// レコードと進捗スナップショット（256MB/512MB ごと）側に残る。
+		if( lpReserved == nullptr ) LeeyesInternal::ShutdownAllocProbe();
 		#if UNICODEHACK_PLUGIN_DEBUG
 		SusieAM00::StopImagePluginDiagnostics();
 		#endif

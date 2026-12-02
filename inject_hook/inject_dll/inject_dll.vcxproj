@@ -56,7 +56,7 @@
       <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/source-charset:utf-8 %(AdditionalOptions)</AdditionalOptions>
       <!-- Diagnostics are enabled explicitly below; avoid _DEBUG so the DLL does not depend on the Debug CRT/STL. -->
-      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;_USRDLL;INJECT_TEST_EXPORTS;UNICODEHACK_PATH_DEBUG=1;UNICODEHACK_PLUGIN_DEBUG=1;UNICODEHACK_STARTUP_DIAGNOSTICS=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;_USRDLL;INJECT_TEST_EXPORTS;UNICODEHACK_PATH_DEBUG=1;UNICODEHACK_PLUGIN_DEBUG=1;UNICODEHACK_STARTUP_DIAGNOSTICS=1;UNICODEHACK_ALLOC_PROBE=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <MinimalRebuild>true</MinimalRebuild>
       <BasicRuntimeChecks>EnableFastChecks</BasicRuntimeChecks>
       <!-- Keep diagnostic macros without requiring the Debug CRT in the legacy Leeyes process. -->
@@ -84,7 +84,7 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <AdditionalOptions>/source-charset:utf-8 %(AdditionalOptions)</AdditionalOptions>
-      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;_USRDLL;INJECT_TEST_EXPORTS;UNICODEHACK_PATH_DEBUG=0;UNICODEHACK_PLUGIN_DEBUG=0;UNICODEHACK_STARTUP_DIAGNOSTICS=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;_USRDLL;INJECT_TEST_EXPORTS;UNICODEHACK_PATH_DEBUG=0;UNICODEHACK_PLUGIN_DEBUG=0;UNICODEHACK_STARTUP_DIAGNOSTICS=0;UNICODEHACK_ALLOC_PROBE=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <PrecompiledHeader />
@@ -135,6 +135,7 @@
     <ClCompile Include="leeyes_internal\delphi_bridge_x86.cpp" />
     <ClCompile Include="leeyes_internal\hook_runtime.cpp" />
     <ClCompile Include="leeyes_internal\ncodehook_bridge.cpp" />
+    <ClCompile Include="leeyes_internal\alloc_probe.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="stdafx.h" />
@@ -154,6 +155,8 @@
     <ClInclude Include="leeyes_internal\delphi_bridge_x86.h" />
     <ClInclude Include="leeyes_internal\hook_runtime.h" />
     <ClInclude Include="leeyes_internal\ncodehook_bridge.h" />
+    <ClInclude Include="leeyes_internal\alloc_probe.h" />
+    <ClInclude Include="leeyes_internal\va_stats.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

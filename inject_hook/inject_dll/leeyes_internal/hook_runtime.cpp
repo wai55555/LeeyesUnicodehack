@@ -1,5 +1,6 @@
 #include "../stdafx.h"
 #include "hook_runtime.h"
+#include "alloc_probe.h"
 #include "delphi_bridge_x86.h"
 #include "file_move_batch.h"
 #include "target_resolver.h"
@@ -71,6 +72,12 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
+	// Phase 0 measurement (default off, Debug only).  Reads inject_dll.ini and
+	// installs nothing when AllocProbe=0.
+	// The Phase 1 VA arena is disabled: the measured failure was a 3 MB
+	// HeapAlloc, not a VirtualAlloc, so the arena never applied
+	// (va_arena.h keeps the record and the reason).
+	InstallAllocProbe();
 	const bool traceEnabled = ReadTraceSetting();
 	const bool batchEnabled = ReadInternalSetting("FileMoveBatch", 1) != 0;
 	const bool listDeleteBatchEnabled = batchEnabled

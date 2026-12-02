@@ -1,0 +1,33 @@
+#include <windows.h>
+
+1 VERSIONINFO
+FILEVERSION     2026,12,2,0
+PRODUCTVERSION  2026,12,2,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "LeeyesUnicodeHack"
+            VALUE "FileDescription",  "Leeyes Large Address Aware helper"
+            VALUE "FileVersion",      "2026.12.2.0"
+            VALUE "InternalName",     "LeeyesLAA"
+            VALUE "LegalCopyright",   "LeeyesUnicodeHack project"
+            VALUE "OriginalFilename", "LeeyesLAA.exe"
+            VALUE "ProductName",      "Leeyes Unicode Hack"
+            VALUE "ProductVersion",   "2026.12.2.0"
+            VALUE "Comments",         "Toggles the PE LAA flag only. Does not change Leeyes behaviour."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+1 RT_MANIFEST "laa_tool.manifest"
