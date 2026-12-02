@@ -31,6 +31,7 @@
 #endif
 #include "leeyes_internal/hook_runtime.h"
 #include "leeyes_internal/alloc_probe.h"
+#include "leeyes_internal/thumbnail_probe.h"
 #if UNICODEHACK_PLUGIN_DEBUG
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -484,6 +485,12 @@ bool IsBestFitConversion( const std::wstring& wide, const std::string& ansi )
 	bool ResolveAnsiPathCollision( const std::string& ansiPath, std::wstring& resolved,
 		bool preserveFinalMask = false );
 	
+// Issue #12 Plan A helpers (defined later in this namespace).
+bool ReadSubstituteSetting();
+bool HasSubstitutedName( const std::string& ansiPath );
+std::wstring RevertSubstitutedLeaf( const std::wstring& leaf );
+int SubstituteWide( const wchar_t* input, int length, wchar_t* output );
+
 std::wstring GetWidePath( std::string Path )
 {
 	// Some callers (including Susie/WIC paths) pass an extended-length prefix
@@ -497,7 +504,9 @@ std::wstring GetWidePath( std::string Path )
 	std::wstring syntheticPath;
 	if( LookupSyntheticPathAlias(Path, syntheticPath) ) return syntheticPath;
 
-	if( Path.find('?') != std::string::npos )
+	const bool substitutedName = Utility::ReadSubstituteSetting()
+		&& Utility::HasSubstitutedName( Path );
+	if( Path.find('?') != std::string::npos || substitutedName )
 	{
 		std::lock_guard<std::mutex> lock(gWidePathCacheMutex);
 		auto it = gWidePathCache.find( Path );
@@ -509,7 +518,8 @@ std::wstring GetWidePath( std::string Path )
 	// against the real directory entries before the legacy wildcard fallback
 	// can return only a parent directory or the first unrelated match.
 	std::wstring collisionPath;
-	if( Path.find('?') != std::string::npos && Path.find('*') == std::string::npos )
+	if( ( Path.find('?') != std::string::npos || substitutedName )
+		&& Path.find('*') == std::string::npos )
 	{
 		if( !ResolveAnsiPathCollision(Path, collisionPath) ) return std::wstring();
 		std::lock_guard<std::mutex> lock(gWidePathCacheMutex);
@@ -810,9 +820,104 @@ bool HasAnsiPathLengthIssue( LPCSTR path )
 	return path && strlen(path) >= MAX_PATH - 1;
 }
 
+// Issue #12: characters that CP932 cannot represent (for example the look-alike
+// slash U+29F8) are converted to '?', which makes the name ambiguous: Leeyes
+// keeps that damaged ANSI name internally, so its thumbnail bookkeeping (and the
+// rename dialog) sees '?' while the real file has the original character.
+//
+// Plan A: on the ANSI conversion boundary, rewrite such characters to a
+// representable stand-in (U+29F8 -> U+FF0F FULLWIDTH SOLIDUS).  Leeyes then has a
+// unique, representable name, and the file API layer maps the stand-in back to
+// the real directory entry.  Disabled by default.
+struct AnsiSubstitution
+{
+	wchar_t from;
+	wchar_t to;
+	const char* utf8From;   // only used for diagnostics
+};
+
+const AnsiSubstitution kAnsiSubstitutions[] =
+{
+	{ L'\x29F8', L'\xFF0F', "U+29F8" },
+};
+
+bool ReadSubstituteSetting()
+{
+	static volatile LONG cached = -1;
+	LONG value = ::InterlockedCompareExchange( &cached, 0, 0 );
+	if( value >= 0 ) return value != 0;
+	int setting = 0;
+	if( gInjectedModule )
+	{
+		char path[MAX_PATH * 2] = {};
+		if( ::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) )
+		{
+			char* dot = strrchr( path, '.' );
+			if( dot )
+			{
+				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "AnsiSubstitute", 0, path );
+			}
+		}
+	}
+	::InterlockedExchange( &cached, setting != 0 ? 1 : 0 );
+	return setting != 0;
+}
+
+// Returns how many wide characters to write into `output` (no NUL included), or
+// -1 when the input does not contain a substituted character.  `output` must have
+// room for `length` characters.
+int SubstituteWide( const wchar_t* input, int length, wchar_t* output )
+{
+	if( !input || !output || length <= 0 ) return -1;
+	bool changed = false;
+	for( int index = 0; index < length; ++index )
+	{
+		wchar_t value = input[index];
+		for( const AnsiSubstitution& entry : kAnsiSubstitutions )
+		{
+			if( value == entry.from ) { value = entry.to; changed = true; break; }
+		}
+		output[index] = value;
+	}
+	return changed ? length : -1;
+}
+
+bool IsSubstituteByte( unsigned char value )
+{
+	// 0x815E is CP932 FULLWIDTH SOLIDUS (U+FF0F) in the ANSI path bytes that we
+	// generate for U+29F8.
+	return value == 0x81;
+}
+
+bool HasSubstitutedName( const std::string& ansiPath )
+{
+	for( size_t index = 0; index + 1 < ansiPath.size(); ++index )
+	{
+		if( static_cast<unsigned char>( ansiPath[index] ) == 0x81
+			&& static_cast<unsigned char>( ansiPath[index + 1] ) == 0x5E ) return true;
+	}
+	return false;
+}
+
+// Rewrites the stand-in characters in one path component back to the original
+// ones (U+FF0F -> U+29F8).
+std::wstring RevertSubstitutedLeaf( const std::wstring& leaf )
+{
+	std::wstring reverted = leaf;
+	for( const AnsiSubstitution& entry : kAnsiSubstitutions )
+	{
+		for( size_t index = 0; index < reverted.size(); ++index )
+			if( reverted[index] == entry.to ) reverted[index] = entry.from;
+	}
+	return reverted;
+}
+
 bool NeedsAnsiPathAlias( LPCSTR path )
 {
-	return path && (strchr(path, '?') != nullptr || HasAnsiPathLengthIssue(path) || HasSyntheticAlias(path));
+	if( !path ) return false;
+	if( strchr(path, '?') || HasAnsiPathLengthIssue(path) || HasSyntheticAlias(path) ) return true;
+	return ReadSubstituteSetting() && HasSubstitutedName( path );
 }
 
 // CP932 conversion is lossy: different Unicode characters can produce the same
@@ -867,6 +972,23 @@ bool ResolveAnsiPathCollision( const std::string& ansiPath, std::wstring& resolv
 		}
 		WIN32_FIND_DATAW data = {};
 		HANDLE h = INVALID_HANDLE_VALUE;
+		// Plan A: the ANSI name uses a stand-in character, so first try the real
+		// spelling (U+FF0F -> U+29F8) before the CP932 best-fit scan.
+		if( !hasQuestion && Utility::ReadSubstituteSetting() )
+		{
+			const std::wstring revertedLeaf = Utility::RevertSubstitutedLeaf( leaf );
+			if( revertedLeaf != leaf )
+			{
+				h = FindFirstFileWLong( current + revertedLeaf, &data );
+				if( h != INVALID_HANDLE_VALUE )
+				{
+					::FindClose( h );
+					current += data.cFileName;
+					offset = end + 1;
+					continue;
+				}
+			}
+		}
 		if( !hasQuestion ) h = FindFirstFileWLong(current + leaf, &data);
 		if( h != INVALID_HANDLE_VALUE )
 		{
@@ -1592,7 +1714,33 @@ extern "C" void __cdecl LeeyesEnumerationDiagnosticSnapshot(const char* stage, D
 		if( inside )
 			return originalWideCharToMultiByte(codePage, flags, input, inputLength, output, outputLength, defaultChar, usedDefault);
 		inside = true;
-		int ret = originalWideCharToMultiByte(codePage, flags, input, inputLength, output, outputLength, defaultChar, usedDefault);
+		// Plan A: give Leeyes a representable name instead of '?' (default off).
+		const wchar_t* effectiveInput = input;
+		int effectiveLength = inputLength;
+		wchar_t substituted[512] = {};
+		int substitutedLength = -1;
+		if( output && Utility::ReadSubstituteSetting() && input )
+		{
+			const int wideLength = inputLength < 0 ? static_cast<int>( wcslen( input ) ) : inputLength;
+			if( wideLength > 0 && wideLength < static_cast<int>( _countof( substituted ) ) )
+			{
+				substitutedLength = Utility::SubstituteWide( input, wideLength, substituted );
+				if( substitutedLength >= 0 )
+				{
+					effectiveInput = substituted;
+					effectiveLength = inputLength < 0 ? -1 : wideLength;
+				}
+			}
+		}
+		int ret = originalWideCharToMultiByte(codePage, flags, effectiveInput, effectiveLength, output, outputLength, defaultChar, usedDefault);
+		if( substitutedLength >= 0 && ret > 1 && output )
+		{
+			// Keep the display correction working: the text hooks map this ANSI name
+			// back to the original Unicode spelling.
+			std::string ansiName( output, static_cast<size_t>( ret ) - ( inputLength < 0 ? 1u : 0u ) );
+			std::wstring wideName( input, static_cast<size_t>( substitutedLength ) );
+			Utility::RememberLossyDisplayName( ansiName, wideName );
+		}
 		if( (codePage == 932 || (codePage == CP_ACP && ::GetACP() == 932))
 			&& input && output && ret > 1 )
 		{
@@ -4681,6 +4829,8 @@ bool NeedsArchivePathAlias( LPCSTR path )
 {
 	if( !path ) return false;
 	if( strchr(path, '?') ) return true;
+	if( Utility::ReadSubstituteSetting() && Utility::HasSubstitutedName( std::string( path ) ) )
+		return true;
 	if( Utility::HasAnsiPathLengthIssue(path) ) return true;
 	for( const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p; ++p )
 		if( *p >= 0x80 ) return true;
@@ -6517,7 +6667,11 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		// 「プロセス終了時 (lpReserved != NULL) は書き捨ての I/O をしない」という
 		// 判断だけをしている。そのため通常の終了では計測サマリは残らず、値は失敗
 		// レコードと進捗スナップショット（256MB/512MB ごと）側に残る。
-		if( lpReserved == nullptr ) LeeyesInternal::ShutdownAllocProbe();
+		if( lpReserved == nullptr )
+		{
+			LeeyesInternal::ShutdownAllocProbe();
+			LeeyesInternal::ShutdownThumbnailProbe();
+		}
 		#if UNICODEHACK_PLUGIN_DEBUG
 		SusieAM00::StopImagePluginDiagnostics();
 		#endif

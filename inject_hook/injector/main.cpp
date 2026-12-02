@@ -1787,6 +1787,29 @@ static SweepListResult SweepListView(HWND list, DWORD stride, DWORD delayMillise
 	return result;
 }
 
+// Diagnostic: dump the main window's native menu so a view-mode command can be
+// identified, and optionally send one WM_COMMAND before the sweep starts.
+static void DumpMainMenu(HWND window, SweepLogger* logger, HMENU menu, int depth)
+{
+	if( !window || !logger ) return;
+	if( !menu ) menu = ::GetMenu(window);
+	if( !menu ) return;
+	const int count = ::GetMenuItemCount(menu);
+	for( int index = 0; index < count; ++index )
+	{
+		wchar_t text[256] = {};
+		::GetMenuStringW(menu, static_cast<UINT>(index), text, _countof(text), MF_BYPOSITION);
+		const UINT id = ::GetMenuItemID(menu, index);
+		const HMENU submenu = ::GetSubMenu(menu, index);
+		logger->Write(L"menu_item depth=" + std::to_wstring(depth)
+			+ L" pos=" + std::to_wstring(index)
+			+ L" id=" + std::to_wstring(id)
+			+ L" sub=" + std::to_wstring(submenu ? 1 : 0)
+			+ L" text=[" + text + L"]", true);
+		if( submenu ) DumpMainMenu(window, logger, submenu, depth + 1);
+	}
+}
+
 static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 	SweepLogger* logger, bool skipCompleted)
 {
@@ -1798,6 +1821,23 @@ static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 		return 1;
 	}
 
+	{
+		// The child runs on a private desktop, so the launcher is the only process
+		// that can see its windows.  Record the menu structure and, when requested,
+		// switch the list view (thumbnail mode) before the sweep starts.
+		HWND mainWindow = GetWindowHandle(processId);
+		if( mainWindow )
+		{
+			DumpMainMenu(mainWindow, logger, nullptr, 0);
+			const DWORD command = ReadSweepNumber(TEXT("LEYEESW_SWEEP_COMMAND"), 0, 0);
+			if( command != 0 )
+			{
+				::PostMessage(mainWindow, WM_COMMAND, MAKEWPARAM(command & 0xFFFF, 0), 0);
+				if( logger ) logger->Write(L"sweep_command_sent id=" + std::to_wstring(command), true);
+				::Sleep(1500);
+			}
+		}
+	}
 	// The diagnostic sweep is exhaustive by default.  A larger stride is only an
 	// explicit comparison mode and must never be used as the full-test result.
 	const DWORD stride = ReadSweepNumber(TEXT("LEYEESW_SWEEP_STRIDE"), 1, 1);
@@ -1912,6 +1952,31 @@ static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 		}
 		HANDLE targetProcess = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION
 			| PROCESS_VM_READ | PROCESS_VM_WRITE | SYNCHRONIZE, FALSE, processId);
+		// The folder drop can reset the list view to the ini default, so switch to
+		// the thumbnail view after the list exists.  Switching can recreate the list
+		// window, so re-acquire it before the sweep.
+		{
+			const DWORD command = ReadSweepNumber(TEXT("LEYEESW_SWEEP_COMMAND"), 0, 0);
+			if( command != 0 )
+			{
+				HWND mainWindow = GetWindowHandle(processId);
+				if( mainWindow )
+				{
+					// The menu item can be disabled while the list is still settling, so
+					// send it a few times; switching to the same view again is harmless.
+					for( int attempt = 0; attempt < 3; ++attempt )
+					{
+						::PostMessageW(mainWindow, WM_COMMAND, MAKEWPARAM(command & 0xFFFF, 0), 0);
+						::Sleep(900);
+					}
+					HWND refreshedMain = GetWindowHandle(processId);
+					HWND refreshedList = refreshedMain ? FindListViewWindow(refreshedMain) : nullptr;
+					if( logger ) logger->Write(L"sweep_command_applied id=" + std::to_wstring(command)
+						+ L" list=" + std::to_wstring(refreshedList ? 1 : 0), true);
+					if( refreshedList ) list = refreshedList;
+				}
+			}
+		}
 		const SweepListResult sweep = SweepListView(list, stride, delayMilliseconds,
 			targetProcess, directory, inventory, logger);
 		// The address space is at this folder's peak here, which is the state the
@@ -2409,6 +2474,15 @@ int _tmain(int argc, _TCHAR* argv[])
 						throw std::exception("background sweep failed");
 					// The sweep owns this diagnostic Leeyes process. Close only that
 					// process after the requested folders have been exercised.
+					// Leeyes generates thumbnails in the background, so an optional
+					// dwell lets the harness observe the finished state.
+					const DWORD closeDelay = ReadSweepNumber(TEXT("LEYEESW_SWEEP_CLOSE_DELAY_MS"), 0, 0);
+					if( closeDelay > 0 )
+					{
+						if( sweepLogger ) sweepLogger->Write(L"sweep_close_delay ms="
+							+ std::to_wstring(closeDelay), true);
+						::Sleep(closeDelay);
+					}
 					HWND finalWindow = GetWindowHandle(pInfo.dwProcessId);
 					if( finalWindow ) ::PostMessage(finalWindow, WM_CLOSE, 0, 0);
 					if( sweepLogger ) sweepLogger->Write(L"sweep_close_requested", true);

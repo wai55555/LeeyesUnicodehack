@@ -136,6 +136,7 @@
     <ClCompile Include="leeyes_internal\hook_runtime.cpp" />
     <ClCompile Include="leeyes_internal\ncodehook_bridge.cpp" />
     <ClCompile Include="leeyes_internal\alloc_probe.cpp" />
+    <ClCompile Include="leeyes_internal\thumbnail_probe.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="stdafx.h" />
@@ -156,6 +157,7 @@
     <ClInclude Include="leeyes_internal\hook_runtime.h" />
     <ClInclude Include="leeyes_internal\ncodehook_bridge.h" />
     <ClInclude Include="leeyes_internal\alloc_probe.h" />
+    <ClInclude Include="leeyes_internal\thumbnail_probe.h" />
     <ClInclude Include="leeyes_internal\va_stats.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

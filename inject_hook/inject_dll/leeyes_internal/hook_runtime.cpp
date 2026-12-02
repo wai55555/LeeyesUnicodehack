@@ -4,6 +4,7 @@
 #include "delphi_bridge_x86.h"
 #include "file_move_batch.h"
 #include "target_resolver.h"
+#include "thumbnail_probe.h"
 #include "trace_buffer.h"
 #include "tree_notification_batch.h"
 
@@ -88,6 +89,8 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		StartupDiagnosticLog( "environment", detail );
 	}
 	#endif
+	// Debug-only pixel probe for list thumbnails (issue #12).  Off by default.
+	InstallThumbnailProbe();
 	// Phase 0 measurement (default off, Debug only).  Reads inject_dll.ini and
 	// installs nothing when AllocProbe=0.
 	// The Phase 1 VA arena is disabled: the measured failure was a 3 MB
