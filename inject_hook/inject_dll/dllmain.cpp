@@ -5239,6 +5239,8 @@ struct ImagePluginPathStat
 	unsigned long long success = 0;
 	unsigned long long failure = 0;
 	int lastResult = 0;
+	unsigned int lastFlag = 0;
+	bool flagRecorded = false;
 };
 
 std::mutex gImagePluginDiagnosticsMutex;
@@ -5307,6 +5309,11 @@ void RecordImagePluginCall( ImagePluginCallContext* context, const char* api,
 			}
 			++item.calls;
 			item.lastResult = result;
+			if( !item.flagRecorded && ( flag || input != nullptr ) )
+			{
+				item.lastFlag = flag;
+				item.flagRecorded = true;
+			}
 			if( result == SPI_ALL_RIGHT ) ++item.success;
 			else ++item.failure;
 		}
@@ -5344,9 +5351,10 @@ void WriteImagePluginDiagnostics()
 		for( const auto& pair : gImagePluginPathStats )
 		{
 			const auto& item = pair.second;
-			fprintf(log, "path module=[%s] api=[%s] hash=%08lX calls=%llu success=%llu failure=%llu last=%d input=[%s]\n",
+			fprintf(log, "path module=[%s] api=[%s] hash=%08lX calls=%llu success=%llu failure=%llu last=%d flag=0x%X input=[%s]\n",
 				item.module.c_str(), item.api.c_str(), ImagePluginPathHash(item.path),
-				item.calls, item.success, item.failure, item.lastResult, item.path.c_str());
+				item.calls, item.success, item.failure, item.lastResult, item.lastFlag,
+				item.path.c_str());
 		}
 	}
 	fclose(log);
