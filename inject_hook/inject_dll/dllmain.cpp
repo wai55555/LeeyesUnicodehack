@@ -6,6 +6,7 @@
 #define UNICODEHACK_PLUGIN_DEBUG 0
 #endif
 
+#include <cstdarg>
 #include "stdafx.h"
 #include "../common/path_extension.h"
 #include <../NCodeHook/NCodeHookInstantiation.h>
@@ -906,7 +907,7 @@ int SubstituteWide( const wchar_t* input, int length, wchar_t* output )
 	for( int index = 0; index < length; ++index )
 	{
 		wchar_t value = input[index];
-		for( const AnsiSubstitution& entry : kAnsiSubstitutions )
+		for( const Utility::AnsiSubstitution& entry : Utility::kAnsiSubstitutions )
 		{
 			if( value == entry.from ) { value = entry.to; changed = true; break; }
 		}
@@ -5013,6 +5014,10 @@ struct ZipEntryInfo
 	uint32_t compressedSize = 0;
 	uint32_t uncompressedSize = 0;
 	uint32_t localHeaderOffset = 0;
+	// Issue #12: needed to repair entry names that the archive stores as UTF-8.
+	uint16_t generalPurposeFlags = 0;
+	uint32_t dataOffset = 0;          // where the compressed data starts
+	std::string rawName;              // name bytes exactly as stored in the archive
 };
 
 bool ReadArchiveRange( HANDLE file, uint64_t offset, void* buffer, size_t size )
@@ -5075,8 +5080,7 @@ bool BuildZipIndex( const std::wstring& path, std::vector<ZipEntryInfo>& entries
 
 	std::vector<BYTE> central(centralSize);
 	ok = ReadArchiveRange(file, centralOffset, central.data(), central.size());
-	::CloseHandle(file);
-	if( !ok ) return false;
+	if( !ok ) { ::CloseHandle(file); return false; }
 
 	size_t cursor = 0;
 	for( uint16_t i = 0; i < count && cursor + 46 <= central.size(); ++i )
@@ -5089,13 +5093,32 @@ bool BuildZipIndex( const std::wstring& path, std::vector<ZipEntryInfo>& entries
 		size_t recordSize = 46ull + nameLength + extraLength + commentLength;
 		if( cursor + recordSize > central.size() ) return false;
 		ZipEntryInfo entry;
-		entry.method = ZipU16(header + 10);
-		entry.compressedSize = ZipU32(header + 20);
-		entry.uncompressedSize = ZipU32(header + 24);
-		entry.localHeaderOffset = ZipU32(header + 42);
-		entries.push_back(entry);
-		cursor += recordSize;
+	entry.method = ZipU16(header + 10);
+	entry.compressedSize = ZipU32(header + 20);
+	entry.uncompressedSize = ZipU32(header + 24);
+	entry.localHeaderOffset = ZipU32(header + 42);
+	entry.generalPurposeFlags = ZipU16(header + 8);
+	entry.rawName.assign(reinterpret_cast<const char*>(header + 46), nameLength);
+	// Susie reports the pressure data position, so the local header lengths are
+	// needed to compute where the data actually starts.
+	BYTE localHeader[30] = {};
+	if( entry.localHeaderOffset != 0
+		&& ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
+		&& ZipU32(localHeader) == 0x04034B50u )
+	{
+		const uint16_t localName = ZipU16(localHeader + 26);
+		const uint16_t localExtra = ZipU16(localHeader + 28);
+		entry.dataOffset = entry.localHeaderOffset + 30u + localName + localExtra;
 	}
+	else
+	{
+		const uint16_t localExtra = ZipU16(header + 30);
+		entry.dataOffset = entry.localHeaderOffset + 30u + nameLength + localExtra;
+	}
+	entries.push_back(entry);
+	cursor += recordSize;
+	}
+	::CloseHandle(file);
 	return entries.size() == count;
 }
 
@@ -5708,6 +5731,186 @@ bool StopImagePluginDiagnosticsAndJoin()
 
 #endif
 
+// ---------------------------------------------------------------------------
+// UTF-8 entry names inside archives (issue #12 follow-up).
+//
+// arc.spi hands entry names back exactly as the archive stores them.  For zip
+// entries written with the UTF-8 flag, Leeyes then decodes those UTF-8 bytes as
+// CP932 and the list shows mojibake.  Rewriting the FILEINFO names to CP932
+// fixes the display, and extraction is unaffected because Leeyes passes the
+// entry *index* (not the name) to GetFile/GetFileData.
+//
+// Only entries whose central directory really has the UTF-8 flag are touched,
+// and only when the plugin returned those bytes verbatim, so plugins that
+// already convert names are left alone.  Disabled by default.
+bool ReadArchiveUtf8NameSetting()
+{
+	static volatile LONG cached = -1;
+	LONG value = ::InterlockedCompareExchange( &cached, 0, 0 );
+	if( value >= 0 ) return value != 0;
+	int setting = 0;
+	if( gInjectedModule )
+	{
+		char path[MAX_PATH * 2] = {};
+		if( ::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) )
+		{
+			char* dot = strrchr( path, '.' );
+			if( dot )
+			{
+				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "ArchiveUtf8Names", 0, path );
+			}
+		}
+	}
+	::InterlockedExchange( &cached, setting != 0 ? 1 : 0 );
+	return setting != 0;
+}
+
+// UTF-8 -> CP932 with the same stand-ins as the file-name substitution, so a
+// character CP932 cannot represent becomes the look-alike instead of '?'.
+bool Utf8NameToCp932( const std::string& utf8Name, std::string& out )
+{
+	if( utf8Name.empty() ) return false;
+	const int wideLength = ::MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS,
+		utf8Name.data(), static_cast<int>( utf8Name.size() ), nullptr, 0 );
+	if( wideLength <= 0 ) return false;   // not valid UTF-8: leave it alone
+	std::wstring wide( static_cast<size_t>( wideLength ), L'\0' );
+	if( ::MultiByteToWideChar( CP_UTF8, 0, utf8Name.data(), static_cast<int>( utf8Name.size() ),
+		&wide[0], wideLength ) <= 0 ) return false;
+
+	std::wstring stand_in( wide );
+	for( size_t i = 0; i < stand_in.size(); ++i )
+	{
+		for( const Utility::AnsiSubstitution& entry : Utility::kAnsiSubstitutions )
+			if( stand_in[i] == entry.from ) { stand_in[i] = entry.to; break; }
+	}
+
+	const int ansiLength = ::WideCharToMultiByte( 932, 0, stand_in.data(),
+		static_cast<int>( stand_in.size() ), nullptr, 0, nullptr, nullptr );
+	if( ansiLength <= 0 ) return false;
+	std::string converted( static_cast<size_t>( ansiLength ), '\0' );
+	if( ::WideCharToMultiByte( 932, 0, stand_in.data(), static_cast<int>( stand_in.size() ),
+		&converted[0], ansiLength, nullptr, nullptr ) <= 0 ) return false;
+	out.swap( converted );
+	return true;
+}
+
+#if UNICODEHACK_PLUGIN_DEBUG
+void LogArchiveRewrite( const char* format, ... )
+{
+	FILE* lf = nullptr;
+	if( !Utility::OpenDebugLog( &lf ) ) return;
+	char line[512] = {};
+	va_list args;
+	va_start( args, format );
+	_vsnprintf_s( line, _countof( line ), _TRUNCATE, format, args );
+	va_end( args );
+	fprintf( lf, "%s\n", line );
+	fclose( lf );
+}
+#define ARCHIVE_REWRITE_LOG(...) LogArchiveRewrite( __VA_ARGS__ )
+#else
+#define ARCHIVE_REWRITE_LOG(...) ((void)0)
+#endif
+
+// The plugin's FILEINFO layout differs between builds (and LocalSize reports the
+// allocation, not the used size), so the fields are located by searching for the
+// exact name bytes the archive stores, followed by the NUL terminator.
+void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
+{
+	if( !ReadArchiveUtf8NameSetting() )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=setting" );
+		return;
+	}
+	if( !info || !ansiPath )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=args" );
+		return;
+	}
+	BYTE* list = static_cast<BYTE*>( ::LocalLock( info ) );
+	const SIZE_T total = list ? ::LocalSize( info ) : 0;
+	if( !list || total < 2 ) { if( list ) ::LocalUnlock( info ); return; }
+
+	const std::wstring archivePath = Utility::GetWidePath( std::string( ansiPath ) );
+	if( archivePath.empty() )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=zip total=%llu wide=0",
+			static_cast<unsigned long long>( total ) );
+		::LocalUnlock( info );
+		return;
+	}
+	// Only the UTF-8-flagged entries matter, and GetArchiveInfo is called several
+	// times per archive, so the scan is cached by path, size and write time.
+	static std::mutex cacheMutex;
+	struct CachedNames { uint64_t size; uint64_t writeTime; std::vector<ZipEntryInfo> entries; };
+	static std::map<std::wstring, CachedNames> cache;
+	WIN32_FILE_ATTRIBUTE_DATA fileInfo = {};
+	std::vector<ZipEntryInfo> entries;
+	{
+		const bool haveInfo = ::GetFileAttributesExW( archivePath.c_str(),
+			GetFileExInfoStandard, &fileInfo ) != FALSE;
+		const uint64_t size = haveInfo
+			? ( (uint64_t)fileInfo.nFileSizeHigh << 32 ) | fileInfo.nFileSizeLow : 0;
+		const uint64_t writeTime = haveInfo
+			? ( (uint64_t)fileInfo.ftLastWriteTime.dwHighDateTime << 32 )
+				| fileInfo.ftLastWriteTime.dwLowDateTime : 0;
+		std::lock_guard<std::mutex> lock( cacheMutex );
+		auto found = cache.find( archivePath );
+		if( found != cache.end() && found->second.size == size && found->second.writeTime == writeTime )
+		{
+			entries = found->second.entries;
+		}
+		else
+		{
+			std::vector<ZipEntryInfo> index;
+			if( BuildZipIndex( archivePath, index ) )
+			{
+				for( const ZipEntryInfo& entry : index )
+					if( ( entry.generalPurposeFlags & 0x0800 ) && !entry.rawName.empty() )
+						entries.push_back( entry );
+			}
+			CachedNames value;
+			value.size = size;
+			value.writeTime = writeTime;
+			value.entries = entries;
+			cache[archivePath] = value;
+		}
+	}
+	if( entries.empty() )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=no_utf8_names total=%llu",
+			static_cast<unsigned long long>( total ) );
+		::LocalUnlock( info );
+		return;
+	}
+
+	int rewritten = 0;
+	for( const ZipEntryInfo& entry : entries )
+	{
+		if( !( entry.generalPurposeFlags & 0x0800 ) || entry.rawName.empty() ) continue;
+		std::string converted;
+		if( !Utf8NameToCp932( entry.rawName, converted ) ) continue;
+		if( converted.empty() || converted.size() >= 200 || converted == entry.rawName ) continue;
+		for( SIZE_T offset = 0; offset + entry.rawName.size() + 1 <= total; ++offset )
+		{
+			if( memcmp( list + offset, entry.rawName.data(), entry.rawName.size() ) != 0 ) continue;
+			if( list[offset + entry.rawName.size()] != 0 ) continue;
+			const SIZE_T fieldEnd = std::min<SIZE_T>( offset + 200, total );
+			memset( list + offset, 0, fieldEnd - offset );
+			memcpy( list + offset, converted.data(), converted.size() );
+			ARCHIVE_REWRITE_LOG( "archive_name_rewrite input=[%s] before=[%s] after=[%s]",
+				ansiPath, entry.rawName.c_str(), converted.c_str() );
+			++rewritten;
+			break;
+		}
+	}
+	ARCHIVE_REWRITE_LOG( "archive_rewrite_scan total=%llu zip_entries=%llu rewritten=%d",
+		static_cast<unsigned long long>( total ),
+		static_cast<unsigned long long>( entries.size() ), rewritten );
+	::LocalUnlock( info );
+}
+
 int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL *Inf)
 {
 	auto ret = originalGetArchiveInfo( Buf , Len, Flag, Inf );
@@ -5726,6 +5929,8 @@ int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL 
 	// Diagnostic: dump the entry names the archive plugin returned, so the
 	// archive-inner encoding (CP932 vs UTF-8 flagged zips) can be checked from
 	// the log without the UI.
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
 	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
 	{
 		BYTE* list = static_cast<BYTE*>( ::LocalLock( *Inf ) );
@@ -5854,6 +6059,8 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 		if( !retryPath.empty() )
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
 	}
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
 #if UNICODEHACK_PLUGIN_DEBUG
 	LogPluginPath( "GetArchiveInfo", Buf, retryPath.c_str(), originalResult, ret, context->moduleName );
 	if( ret != SPI_ALL_RIGHT )
