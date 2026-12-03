@@ -189,10 +189,14 @@ void ShutdownWindowCapture()
 	::InterlockedExchange( &gStop, 1 );
 	if( gThread )
 	{
+		// PrintWindow is synchronous; the wait below is bounded so a stuck host
+		// cannot block the unload forever.
 		::WaitForSingleObject( gThread, 5000 );
 		::CloseHandle( gThread );
 		gThread = nullptr;
 	}
+	::InterlockedExchange( &gInstalled, 0 );
+	::InterlockedExchange( &gStop, 0 );
 }
 
 } // namespace LeeyesInternal

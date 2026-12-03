@@ -321,16 +321,37 @@ void WriteProbe( const std::vector<std::string>& lines )
 	::ReleaseSRWLockExclusive( &gFileLock );
 }
 
+// Sends a message with a timeout so a hung UI thread cannot keep the probe thread
+// (and the DLL unload) waiting forever.  Buffers passed through the message are
+// thread-local statics: if the receiver handles the message after the timeout it
+// still writes into live memory instead of a dead stack frame.
+const DWORD kProbeMessageTimeoutMs = 500;
+
+bool ProbeSend( HWND window, UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result )
+{
+	const LRESULT value = ::SendMessageTimeoutW( window, message, wParam, lParam,
+		SMTO_ABORTIFHUNG | SMTO_BLOCK, kProbeMessageTimeoutMs,
+		reinterpret_cast<PDWORD_PTR>( &result ) );
+	if( value == 0 )
+	{
+		result = 0;
+		return false;
+	}
+	return true;
+}
+
 void ProbeItems( const ListCandidate& candidate, std::vector<std::string>& lines )
 {
 	const HWND list = candidate.window;
-	const LRESULT count = ::SendMessageW( list, LVM_GETITEMCOUNT, 0, 0 );
+	LRESULT count = 0;
+	if( !ProbeSend( list, LVM_GETITEMCOUNT, 0, 0, count ) ) return;
 
 	HIMAGELIST lists[2] = {};
-	lists[0] = reinterpret_cast<HIMAGELIST>(
-		::SendMessageW( list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0 ) );
-	lists[1] = reinterpret_cast<HIMAGELIST>(
-		::SendMessageW( list, LVM_GETIMAGELIST, LVSIL_SMALL, 0 ) );
+	LRESULT listResult = 0;
+	if( ProbeSend( list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0, listResult ) )
+		lists[0] = reinterpret_cast<HIMAGELIST>( listResult );
+	if( ProbeSend( list, LVM_GETIMAGELIST, LVSIL_SMALL, 0, listResult ) )
+		lists[1] = reinterpret_cast<HIMAGELIST>( listResult );
 	int counts[2] = { 0, 0 };
 	for( int which = 0; which < 2; ++which )
 		counts[which] = lists[which] ? ::ImageList_GetImageCount( lists[which] ) : 0;
@@ -338,7 +359,7 @@ void ProbeItems( const ListCandidate& candidate, std::vector<std::string>& lines
 	char line[400] = {};
 	sprintf_s( line, "thumb_probe class=%s visible=%d size=%dx%d items=%ld normal=%d/%d small=%d/%d",
 		candidate.className, candidate.visible ? 1 : 0, candidate.width, candidate.height,
-		(long)count, lists[0] ? 1 : 0, counts[0], lists[1] ? 1 : 0 );
+		(long)count, lists[0] ? 1 : 0, counts[0], lists[1] ? 1 : 0, counts[1] );
 	lines.push_back( line );
 	if( count <= 0 ) return;
 
@@ -347,20 +368,24 @@ void ProbeItems( const ListCandidate& candidate, std::vector<std::string>& lines
 	{
 		// The stored item text is the name Leeyes keeps internally; the drawing
 		// hooks restore the real spelling for display, so both are recorded.
-		LVITEMW textItem = {};
+		static thread_local LVITEMW textItem = {};
+		static thread_local wchar_t itemText[260] = {};
+		textItem = LVITEMW();
 		textItem.mask = LVIF_TEXT;
 		textItem.iItem = index;
-		wchar_t itemText[260] = {};
 		textItem.pszText = itemText;
 		textItem.cchTextMax = _countof( itemText );
-		::SendMessageW( list, LVM_GETITEMTEXTW, index,
-			reinterpret_cast<LPARAM>( &textItem ) );
+		memset( itemText, 0, sizeof( itemText ) );
+		LRESULT textResult = 0;
+		ProbeSend( list, LVM_GETITEMTEXTW, index, reinterpret_cast<LPARAM>( &textItem ), textResult );
 
-		LVITEMA item = {};
+		static thread_local LVITEMA item = {};
+		item = LVITEMA();
 		item.mask = LVIF_IMAGE;
 		item.iItem = index;
 		item.iImage = -1;
-		::SendMessageW( list, LVM_GETITEM, index, reinterpret_cast<LPARAM>( &item ) );
+		LRESULT itemResult = 0;
+		ProbeSend( list, LVM_GETITEM, index, reinterpret_cast<LPARAM>( &item ), itemResult );
 		const int imageIndex = static_cast<int>( item.iImage );
 		bool measured = false;
 		ItemSignature signature;
@@ -460,10 +485,14 @@ void ShutdownThumbnailProbe()
 	::InterlockedExchange( &gStop, 1 );
 	if( gThread )
 	{
-		::WaitForSingleObject( gThread, 3000 );
+		// The probe waits at most kProbeMessageTimeoutMs per message, so this join
+		// finishes even when the UI thread is stuck.
+		::WaitForSingleObject( gThread, 5000 );
 		::CloseHandle( gThread );
 		gThread = nullptr;
 	}
+	::InterlockedExchange( &gInstalled, 0 );
+	::InterlockedExchange( &gStop, 0 );
 }
 
 } // namespace LeeyesInternal
