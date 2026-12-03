@@ -308,6 +308,33 @@ HWND GetWindowHandle(	const DWORD TargetID)
 	return context.result;
 }
 
+struct ClassSearchContext
+{
+	const wchar_t* className;
+	HWND result;
+};
+
+static BOOL CALLBACK FindChildByClassCallback(HWND window, LPARAM parameter)
+{
+	ClassSearchContext* context = reinterpret_cast<ClassSearchContext*>(parameter);
+	TCHAR className[256] = {};
+	GetClassName(window, className, _countof(className));
+	if( _tcsicmp(className, context->className) == 0 )
+	{
+		context->result = window;
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static HWND FindChildByClass(HWND mainWindow, const wchar_t* className)
+{
+	if( !mainWindow || !className ) return nullptr;
+	ClassSearchContext context = { className, nullptr };
+	EnumChildWindows(mainWindow, FindChildByClassCallback, reinterpret_cast<LPARAM>(&context));
+	return context.result;
+}
+
 static HWND FindListViewWindow(HWND mainWindow)
 {
 	struct ListSearchContext
@@ -1184,6 +1211,27 @@ struct ListViewSnapshot
 	bool valid;
 };
 
+static bool ReadListItemRect(HANDLE process, HWND list, DWORD index, RECT& rect)
+{
+	if( !process || !list ) return false;
+	LPRECT remote = static_cast<LPRECT>(::VirtualAllocEx(process, NULL, sizeof(RECT),
+		MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+	if( !remote ) return false;
+	bool success = false;
+	LRESULT result = 0;
+	if( SendWindowMessageWithTimeout(list, LVM_GETITEMRECT, index,
+		reinterpret_cast<LPARAM>(remote), 1000, result) && result )
+	{
+		SIZE_T read = 0;
+		RECT value = {};
+		success = ::ReadProcessMemory(process, remote, &value, sizeof(value), &read)
+			&& read == sizeof(value);
+		if( success ) rect = value;
+	}
+	::VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+	return success;
+}
+
 static bool ReadListItemText(HANDLE process, HWND list, DWORD index, std::string& text)
 {
 	if( !process || !list ) return false;
@@ -2021,6 +2069,87 @@ static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 		// TAcvListView is useful for observing the result, but posting the drop to
 		// that child does not enter Leeyes' folder-change path reliably.
 		HWND dropTarget = mainWindow;
+		// Diagnostic: keep the folder Leeyes opened from its own settings (the
+		// thumbnail view is reset to details by a drop), so a view can be checked.
+		const bool skipDrop = ReadSweepNumber(TEXT("LEYEESW_SWEEP_NO_DROP"), 0, 0) != 0;
+		if( skipDrop )
+		{
+			if( logger ) logger->Write(L"folder_drop_skipped path=[" + directory + L"]");
+			::Sleep( static_cast<DWORD>( delayMilliseconds > 0 ? delayMilliseconds : 1000 ) );
+			::Sleep( 4000 );
+			// Optional synthetic input for view checks: select an item and press a
+			// key (for example F2 for the rename dialog).  Coordinates are relative
+			// to the list window.
+			HWND displayList = FindListViewWindow(GetWindowHandle(processId));
+			DumpWindowTree(processId, logger, L"display_only");
+			DWORD clickX = ReadSweepNumber(TEXT("LEYEESW_CLICK_X"), 0xFFFFFFFF, 0);
+			DWORD clickY = ReadSweepNumber(TEXT("LEYEESW_CLICK_Y"), 0xFFFFFFFF, 0);
+			const DWORD clickItem = ReadSweepNumber(TEXT("LEYEESW_CLICK_ITEM"), 0xFFFFFFFF, 0);
+			if( displayList && clickItem != 0xFFFFFFFF )
+			{
+				HANDLE clickProcess = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION
+					| PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, processId);
+				RECT itemRect = {};
+				if( clickProcess && ReadListItemRect(clickProcess, displayList, clickItem, itemRect) )
+				{
+					clickX = static_cast<DWORD>((itemRect.left + itemRect.right) / 2);
+					clickY = static_cast<DWORD>((itemRect.top + itemRect.bottom) / 2);
+					if( logger ) logger->Write(L"item_rect index=" + std::to_wstring(clickItem)
+						+ L" rect=" + std::to_wstring(itemRect.left) + L"," + std::to_wstring(itemRect.top)
+						+ L"," + std::to_wstring(itemRect.right) + L"," + std::to_wstring(itemRect.bottom));
+				}
+				if( clickProcess ) ::CloseHandle(clickProcess);
+			}
+			{
+				const DWORD clickClass = ReadSweepNumber(TEXT("LEYEESW_CLICK_CLASS"), 0, 0);
+				if( clickClass != 0 )
+				{
+					HWND byClass = FindChildByClass(GetWindowHandle(processId), L"TScrollBox");
+					if( byClass )
+					{
+						displayList = byClass;
+						if( logger ) logger->Write(L"click_target_class=TScrollBox");
+					}
+				}
+			}
+			if( displayList && clickX != 0xFFFFFFFF && clickY != 0xFFFFFFFF )
+			{
+				const LPARAM position = MAKELPARAM(clickX & 0xFFFF, clickY & 0xFFFF);
+				const DWORD clickCount = ReadSweepNumber(TEXT("LEYEESW_CLICK_COUNT"), 1, 1);
+				::PostMessageW(displayList, WM_MOUSEMOVE, 0, position);
+				for( DWORD click = 0; click < (clickCount ? clickCount : 1); ++click )
+				{
+					::PostMessageW(displayList, WM_LBUTTONDOWN, MK_LBUTTON, position);
+					::PostMessageW(displayList, WM_LBUTTONUP, 0, position);
+					::Sleep(80);
+				}
+				::Sleep(1200);
+				if( logger ) logger->Write(L"item_click x=" + std::to_wstring(clickX)
+					+ L" y=" + std::to_wstring(clickY));
+			}
+			const DWORD sendKey = ReadSweepNumber(TEXT("LEYEESW_SEND_KEY"), 0, 0);
+			if( displayList && sendKey != 0 )
+			{
+				::PostMessageW(displayList, WM_KEYDOWN, sendKey & 0xFFFF, 0);
+				::Sleep(80);
+				::PostMessageW(displayList, WM_KEYUP, sendKey & 0xFFFF, 0);
+				if( logger ) logger->Write(L"key_sent vk=" + std::to_wstring(sendKey));
+				::Sleep(3000);
+			}
+			const DWORD sendCommand = ReadSweepNumber(TEXT("LEYEESW_SEND_COMMAND"), 0, 0);
+			if( sendCommand != 0 )
+			{
+				HWND commandWindow = GetWindowHandle(processId);
+				if( commandWindow )
+				{
+					::PostMessageW(commandWindow, WM_COMMAND, MAKEWPARAM(sendCommand & 0xFFFF, 0), 0);
+					if( logger ) logger->Write(L"command_sent id=" + std::to_wstring(sendCommand));
+					::Sleep(3000);
+				}
+			}
+			if( logger ) logger->Write(L"folder_display_only path=[" + directory + L"]");
+			continue;
+		}
 		if( !mainWindow || !dropTarget || !PostDropPath(dropTarget, directory.c_str(),
 			synchronousDrop) )
 		{
@@ -2583,6 +2712,12 @@ int _tmain(int argc, _TCHAR* argv[])
 						if( sweepLogger ) sweepLogger->Write(L"sweep_close_delay ms="
 							+ std::to_wstring(closeDelay), true);
 						::Sleep(closeDelay);
+					}
+					if( ReadSweepNumber(TEXT("LEYEESW_SWEEP_NO_CLOSE"), 0, 0) != 0 )
+					{
+						if( sweepLogger ) sweepLogger->Write(L"sweep_keep_alive", true);
+						::Sleep( 1000 );
+						return 0;
 					}
 					HWND finalWindow = GetWindowHandle(pInfo.dwProcessId);
 					if( finalWindow ) ::PostMessage(finalWindow, WM_CLOSE, 0, 0);

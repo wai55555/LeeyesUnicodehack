@@ -5,6 +5,7 @@
 #include "file_move_batch.h"
 #include "target_resolver.h"
 #include "thumbnail_probe.h"
+#include "window_capture.h"
 #include "trace_buffer.h"
 #include "tree_notification_batch.h"
 
@@ -91,6 +92,7 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 	#endif
 	// Debug-only pixel probe for list thumbnails (issue #12).  Off by default.
 	InstallThumbnailProbe();
+	InstallWindowCapture();
 	// Phase 0 measurement (default off, Debug only).  Reads inject_dll.ini and
 	// installs nothing when AllocProbe=0.
 	// The Phase 1 VA arena is disabled: the measured failure was a 3 MB

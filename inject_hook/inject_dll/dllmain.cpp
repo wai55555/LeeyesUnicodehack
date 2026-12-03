@@ -32,6 +32,7 @@
 #include "leeyes_internal/hook_runtime.h"
 #include "leeyes_internal/alloc_probe.h"
 #include "leeyes_internal/thumbnail_probe.h"
+#include "leeyes_internal/window_capture.h"
 #if UNICODEHACK_PLUGIN_DEBUG
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -6968,6 +6969,7 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		{
 			LeeyesInternal::ShutdownAllocProbe();
 			LeeyesInternal::ShutdownThumbnailProbe();
+			LeeyesInternal::ShutdownWindowCapture();
 		}
 		#if UNICODEHACK_PLUGIN_DEBUG
 		SusieAM00::StopImagePluginDiagnostics();
