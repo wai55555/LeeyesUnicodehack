@@ -7,6 +7,9 @@
 #endif
 
 #include <cstdarg>
+#include <algorithm>
+#include <deque>
+#include <set>
 #include "stdafx.h"
 #include "../common/path_extension.h"
 #include <../NCodeHook/NCodeHookInstantiation.h>
@@ -490,18 +493,44 @@ bool IsBestFitConversion( const std::wstring& wide, const std::string& ansi )
 // Issue #12 Plan A helpers (defined later in this namespace).
 // Display restoration without an ANSI round trip: the drawing code receives the
 // substituted wide name (U+FF0F), so the pair is kept in wide form as well.
-std::map<std::wstring, std::wstring> gSubstitutedWideNames;
+// Full paths are matched first.  A bare file name is only used while it maps to a
+// single original spelling, so two folders with the same substituted name cannot
+// steal each other's restoration.  Both maps are bounded.
+std::map<std::wstring, std::wstring> gSubstitutedWidePaths;
+std::map<std::wstring, std::wstring> gSubstitutedWideLeaves;
+std::set<std::wstring> gAmbiguousSubstitutedLeaves;
 std::mutex gSubstitutedWideMutex;
+const size_t kSubstitutedWideLimit = 4096;
 
 void RememberSubstitutedWide( const std::wstring& substituted, const std::wstring& original )
 {
 	if( substituted.empty() || original.empty() || substituted == original ) return;
 	std::lock_guard<std::mutex> lock( gSubstitutedWideMutex );
-	gSubstitutedWideNames[substituted] = original;
+	if( gSubstitutedWidePaths.size() >= kSubstitutedWideLimit && !gSubstitutedWidePaths.empty() )
+		gSubstitutedWidePaths.erase( gSubstitutedWidePaths.begin() );
+	gSubstitutedWidePaths[substituted] = original;
+
 	const size_t slash = substituted.find_last_of( L"\\/" );
 	const size_t wideSlash = original.find_last_of( L"\\/" );
-	if( slash != std::wstring::npos && wideSlash != std::wstring::npos )
-		gSubstitutedWideNames[substituted.substr( slash + 1 )] = original.substr( wideSlash + 1 );
+	if( slash == std::wstring::npos || wideSlash == std::wstring::npos ) return;
+	const std::wstring leaf = substituted.substr( slash + 1 );
+	const std::wstring originalLeaf = original.substr( wideSlash + 1 );
+	auto existing = gSubstitutedWideLeaves.find( leaf );
+	if( existing != gSubstitutedWideLeaves.end() )
+	{
+		if( existing->second == originalLeaf ) return;
+		// Two different originals share this leaf: do not guess any more.
+		gSubstitutedWideLeaves.erase( existing );
+		if( gAmbiguousSubstitutedLeaves.size() >= kSubstitutedWideLimit
+			&& !gAmbiguousSubstitutedLeaves.empty() )
+			gAmbiguousSubstitutedLeaves.erase( gAmbiguousSubstitutedLeaves.begin() );
+		gAmbiguousSubstitutedLeaves.insert( leaf );
+		return;
+	}
+	if( gAmbiguousSubstitutedLeaves.count( leaf ) ) return;
+	if( gSubstitutedWideLeaves.size() >= kSubstitutedWideLimit && !gSubstitutedWideLeaves.empty() )
+		gSubstitutedWideLeaves.erase( gSubstitutedWideLeaves.begin() );
+	gSubstitutedWideLeaves[leaf] = originalLeaf;
 }
 
 bool LookupSubstitutedWide( LPCWSTR text, int length, std::wstring& original )
@@ -511,8 +540,15 @@ bool LookupSubstitutedWide( LPCWSTR text, int length, std::wstring& original )
 	while( !key.empty() && ( key.back() == L' ' || key.back() == L'\0' ) ) key.pop_back();
 	if( key.empty() ) return false;
 	std::lock_guard<std::mutex> lock( gSubstitutedWideMutex );
-	auto found = gSubstitutedWideNames.find( key );
-	if( found == gSubstitutedWideNames.end() ) return false;
+	auto found = gSubstitutedWidePaths.find( key );
+	if( found != gSubstitutedWidePaths.end() )
+	{
+		original = found->second;
+		return true;
+	}
+	if( key.find_first_of( L"\\/" ) != std::wstring::npos ) return false;
+	found = gSubstitutedWideLeaves.find( key );
+	if( found == gSubstitutedWideLeaves.end() ) return false;
 	original = found->second;
 	return true;
 }
@@ -1748,25 +1784,32 @@ extern "C" void __cdecl LeeyesEnumerationDiagnosticSnapshot(const char* stage, D
 			return originalWideCharToMultiByte(codePage, flags, input, inputLength, output, outputLength, defaultChar, usedDefault);
 		inside = true;
 		// Plan A: give Leeyes a representable name instead of '?' (default off).
+		// The substitution also applies to the size query: otherwise the caller sizes
+		// the buffer for '?' (one byte) while the real conversion needs the two bytes
+		// of the stand-in.  It is limited to CP932 conversions.
+		const bool cp932Conversion = codePage == 932 || ( codePage == CP_ACP && ::GetACP() == 932 );
 		const wchar_t* effectiveInput = input;
 		int effectiveLength = inputLength;
-		wchar_t substituted[512] = {};
+		std::vector<wchar_t> substitutedStorage;
 		int substitutedLength = -1;
-		if( output && Utility::ReadSubstituteSetting() && input )
+		if( cp932Conversion && input && Utility::ReadSubstituteSetting() )
 		{
 			const int wideLength = inputLength < 0 ? static_cast<int>( wcslen( input ) ) : inputLength;
-			if( wideLength > 0 && wideLength < static_cast<int>( _countof( substituted ) ) )
+			if( wideLength > 0 )
 			{
-				substitutedLength = Utility::SubstituteWide( input, wideLength, substituted );
+				substitutedStorage.assign( static_cast<size_t>( wideLength ) + 1, L'\0' );
+				substitutedLength = Utility::SubstituteWide( input, wideLength, substitutedStorage.data() );
 				if( substitutedLength >= 0 )
 				{
-					effectiveInput = substituted;
+					effectiveInput = substitutedStorage.data();
 					effectiveLength = inputLength < 0 ? -1 : wideLength;
 				}
 			}
 		}
 		int ret = originalWideCharToMultiByte(codePage, flags, effectiveInput, effectiveLength, output, outputLength, defaultChar, usedDefault);
-		if( substitutedLength >= 0 && ret > 1 && output )
+		// A size query writes nothing into `output`, so the name is only recorded when
+		// the conversion really produced `ret` bytes in the caller's buffer.
+		if( substitutedLength >= 0 && output && outputLength > 0 && ret > 1 && ret <= outputLength )
 		{
 			// Keep the display correction working: the text hooks map this ANSI name
 			// back to the original Unicode spelling.
@@ -1777,8 +1820,8 @@ extern "C" void __cdecl LeeyesEnumerationDiagnosticSnapshot(const char* stage, D
 			// can restore the original spelling for the list.
 			Utility::RememberLossyDisplayName( ansiName, wideName, true );
 			Utility::RememberSubstitutedWide(
-				std::wstring( substituted, static_cast<size_t>( substitutedLength ) ), wideName );
-		#if defined( _DEBUG ) || defined( UNICODEHACK_PLUGIN_DEBUG )
+				std::wstring( substitutedStorage.data(), static_cast<size_t>( substitutedLength ) ), wideName );
+		#if UNICODEHACK_PLUGIN_DEBUG
 			{
 				char logPath[MAX_PATH * 2] = {};
 				if( gInjectedModule && ::GetModuleFileNameA( gInjectedModule, logPath, _countof( logPath ) ) )
@@ -4014,7 +4057,7 @@ namespace User32
 	// representable.  Debug builds only; enabled by the AnsiSubstitute setting.
 	void LogSubstitutedDisplay( const char* hook, const std::wstring& wide )
 	{
-	#if defined( _DEBUG ) || defined( UNICODEHACK_PLUGIN_DEBUG )
+	#if UNICODEHACK_PLUGIN_DEBUG
 		if( wide.find( L'\x29F8' ) == std::wstring::npos ) return;
 		char path[MAX_PATH * 2] = {};
 		if( !gInjectedModule ) return;
@@ -5052,74 +5095,75 @@ bool BuildZipIndex( const std::wstring& path, std::vector<ZipEntryInfo>& entries
 	HANDLE file = Utility::CreateFileWLong(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if( file == INVALID_HANDLE_VALUE ) return false;
-	LARGE_INTEGER fileSize;
-	bool ok = ::GetFileSizeEx(file, &fileSize) != FALSE && fileSize.QuadPart >= 22;
-	if( !ok ) { ::CloseHandle(file); return false; }
 
-	const uint64_t tailLength = std::min<uint64_t>((uint64_t)fileSize.QuadPart, 0x10000ull + 22ull);
-	std::vector<BYTE> tail((size_t)tailLength);
-	ok = ReadArchiveRange(file, (uint64_t)fileSize.QuadPart - tailLength, tail.data(), tail.size());
-	if( !ok ) { ::CloseHandle(file); return false; }
+	bool ok = false;
+	do
+	{
+		LARGE_INTEGER fileSize = {};
+		if( !::GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < 22 ) break;
 
-	size_t eocd = SIZE_MAX;
-	for( size_t i = tail.size() - 22; ; --i )
-	{
-		if( ZipU32(tail.data() + i) == 0x06054B50u ) { eocd = i; break; }
-		if( i == 0 ) break;
-	}
-	if( eocd == SIZE_MAX ) { ::CloseHandle(file); return false; }
+		const uint64_t tailLength = std::min<uint64_t>((uint64_t)fileSize.QuadPart, 0x10000ull + 22ull);
+		std::vector<BYTE> tail((size_t)tailLength);
+		if( !ReadArchiveRange(file, (uint64_t)fileSize.QuadPart - tailLength, tail.data(), tail.size()) ) break;
 
-	uint16_t count = ZipU16(tail.data() + eocd + 10);
-	uint32_t centralSize = ZipU32(tail.data() + eocd + 12);
-	uint32_t centralOffset = ZipU32(tail.data() + eocd + 16);
-	if( !count || !centralSize || (uint64_t)centralOffset + centralSize > (uint64_t)fileSize.QuadPart )
-	{
-		::CloseHandle(file);
-		return false;
-	}
+		size_t eocd = SIZE_MAX;
+		for( size_t i = tail.size() - 22; ; --i )
+		{
+			if( ZipU32(tail.data() + i) == 0x06054B50u ) { eocd = i; break; }
+			if( i == 0 ) break;
+		}
+		if( eocd == SIZE_MAX ) break;
 
-	std::vector<BYTE> central(centralSize);
-	ok = ReadArchiveRange(file, centralOffset, central.data(), central.size());
-	if( !ok ) { ::CloseHandle(file); return false; }
+		const uint16_t count = ZipU16(tail.data() + eocd + 10);
+		const uint32_t centralSize = ZipU32(tail.data() + eocd + 12);
+		const uint32_t centralOffset = ZipU32(tail.data() + eocd + 16);
+		if( !count || !centralSize || (uint64_t)centralOffset + centralSize > (uint64_t)fileSize.QuadPart ) break;
 
-	size_t cursor = 0;
-	for( uint16_t i = 0; i < count && cursor + 46 <= central.size(); ++i )
-	{
-		const BYTE* header = central.data() + cursor;
-		if( ZipU32(header) != 0x02014B50u ) return false;
-		uint16_t nameLength = ZipU16(header + 28);
-		uint16_t extraLength = ZipU16(header + 30);
-		uint16_t commentLength = ZipU16(header + 32);
-		size_t recordSize = 46ull + nameLength + extraLength + commentLength;
-		if( cursor + recordSize > central.size() ) return false;
-		ZipEntryInfo entry;
-	entry.method = ZipU16(header + 10);
-	entry.compressedSize = ZipU32(header + 20);
-	entry.uncompressedSize = ZipU32(header + 24);
-	entry.localHeaderOffset = ZipU32(header + 42);
-	entry.generalPurposeFlags = ZipU16(header + 8);
-	entry.rawName.assign(reinterpret_cast<const char*>(header + 46), nameLength);
-	// Susie reports the pressure data position, so the local header lengths are
-	// needed to compute where the data actually starts.
-	BYTE localHeader[30] = {};
-	if( entry.localHeaderOffset != 0
-		&& ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
-		&& ZipU32(localHeader) == 0x04034B50u )
-	{
-		const uint16_t localName = ZipU16(localHeader + 26);
-		const uint16_t localExtra = ZipU16(localHeader + 28);
-		entry.dataOffset = entry.localHeaderOffset + 30u + localName + localExtra;
-	}
-	else
-	{
-		const uint16_t localExtra = ZipU16(header + 30);
-		entry.dataOffset = entry.localHeaderOffset + 30u + nameLength + localExtra;
-	}
-	entries.push_back(entry);
-	cursor += recordSize;
-	}
+		std::vector<BYTE> central(centralSize);
+		if( !ReadArchiveRange(file, centralOffset, central.data(), central.size()) ) break;
+
+		bool broken = false;
+		size_t cursor = 0;
+		for( uint16_t i = 0; i < count && cursor + 46 <= central.size(); ++i )
+		{
+			const BYTE* header = central.data() + cursor;
+			if( ZipU32(header) != 0x02014B50u ) { broken = true; break; }
+			const uint16_t nameLength = ZipU16(header + 28);
+			const uint16_t extraLength = ZipU16(header + 30);
+			const uint16_t commentLength = ZipU16(header + 32);
+			const size_t recordSize = 46ull + nameLength + extraLength + commentLength;
+			if( cursor + recordSize > central.size() ) { broken = true; break; }
+
+			ZipEntryInfo entry;
+			entry.method = ZipU16(header + 10);
+			entry.compressedSize = ZipU32(header + 20);
+			entry.uncompressedSize = ZipU32(header + 24);
+			entry.localHeaderOffset = ZipU32(header + 42);
+			entry.generalPurposeFlags = ZipU16(header + 8);
+			entry.rawName.assign(reinterpret_cast<const char*>(header + 46), nameLength);
+			// Susie reports the position of the compressed data, so the local header
+			// lengths are needed once to know where that data starts.  Offset 0 is a
+			// valid local header position (the first entry), so it is read like any
+			// other entry; only a failed read falls back to the central directory.
+			BYTE localHeader[30] = {};
+			if( ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
+				&& ZipU32(localHeader) == 0x04034B50u )
+			{
+				entry.dataOffset = entry.localHeaderOffset + 30u
+					+ ZipU16(localHeader + 26) + ZipU16(localHeader + 28);
+			}
+			else
+			{
+				entry.dataOffset = entry.localHeaderOffset + 30u + nameLength + extraLength;
+			}
+			entries.push_back(entry);
+			cursor += recordSize;
+		}
+		ok = !broken && entries.size() == count;
+	} while( false );
+
 	::CloseHandle(file);
-	return entries.size() == count;
+	return ok;
 }
 
 class DeflateBitReader
@@ -5355,14 +5399,17 @@ bool ExtractZipEntry( const std::wstring& path, long index, HLOCAL* outputHandle
 	HANDLE file = Utility::CreateFileWLong(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if( file == INVALID_HANDLE_VALUE ) return false;
-	BYTE localHeader[30] = {};
-	bool ok = ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader));
-	if( !ok || ZipU32(localHeader) != 0x04034B50u ) { ::CloseHandle(file); return false; }
-	uint16_t nameLength = ZipU16(localHeader + 26);
-	uint16_t extraLength = ZipU16(localHeader + 28);
-	uint64_t dataOffset = (uint64_t)entry.localHeaderOffset + 30ull + nameLength + extraLength;
+	uint64_t dataOffset = entry.dataOffset;
+	if( dataOffset == 0 )
+	{
+		BYTE localHeader[30] = {};
+		if( !ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
+			|| ZipU32(localHeader) != 0x04034B50u ) { ::CloseHandle(file); return false; }
+		dataOffset = (uint64_t)entry.localHeaderOffset + 30ull
+			+ ZipU16(localHeader + 26) + ZipU16(localHeader + 28);
+	}
 	std::vector<BYTE> compressed(entry.compressedSize);
-	ok = ReadArchiveRange(file, dataOffset, compressed.data(), compressed.size());
+	bool ok = ReadArchiveRange(file, dataOffset, compressed.data(), compressed.size());
 	::CloseHandle(file);
 	if( !ok ) return false;
 
@@ -5817,6 +5864,91 @@ void LogArchiveRewrite( const char* format, ... )
 // The plugin's FILEINFO layout differs between builds (and LocalSize reports the
 // allocation, not the used size), so the fields are located by searching for the
 // exact name bytes the archive stores, followed by the NUL terminator.
+// The plugin's FILEINFO buffer is an array of records, but the record size and the
+// position of the name field differ between plugins (and LocalSize reports the
+// allocation, not the used size).  The grid is detected once from the buffer shape
+// plus the names we are looking for; the rewrite itself then only touches
+// record boundaries, never arbitrary byte positions.
+struct ArchiveFileInfoLayout
+{
+	size_t stride = 0;
+	size_t nameOffset = 0;
+	size_t records = 0;
+};
+
+// Reads the NUL terminated name candidate at `position`; false when there is no
+// plausible name field there.
+bool ReadArchiveNameAt( const BYTE* list, SIZE_T total, size_t position, size_t limit,
+	const char*& name, size_t& length )
+{
+	name = nullptr;
+	length = 0;
+	if( position >= total ) return false;
+	const size_t available = std::min<size_t>( std::min<size_t>( limit, total - position ), 200 );
+	if( available < 2 ) return false;
+	const char* text = reinterpret_cast<const char*>( list + position );
+	const size_t found = strnlen_s( text, available );
+	if( found == 0 || found >= available ) return false;
+	for( size_t i = 0; i < found; ++i )
+	{
+		const unsigned char ch = static_cast<unsigned char>( text[i] );
+		if( ch < 0x20 || ch == 0x7F ) return false;
+	}
+	name = text;
+	length = found;
+	return true;
+}
+
+bool DetectArchiveFileInfoLayout( const BYTE* list, SIZE_T total, size_t entryCount,
+	const std::set<std::string>& names, ArchiveFileInfoLayout& layout )
+{
+	if( !list || total == 0 || entryCount == 0 || names.empty() ) return false;
+	const size_t candidateCounts[] = { entryCount, entryCount + 1, entryCount + 2 };
+	size_t bestMatches = 0;
+	size_t bestStride = 0;
+	size_t bestOffset = 0;
+	size_t bestRecords = 0;
+	for( size_t count : candidateCounts )
+	{
+		if( count == 0 || total % count != 0 ) continue;
+		const size_t stride = total / count;
+		if( stride < 32 || stride > 1024 ) continue;
+		// Sample records spread over the whole array, so entries whose names only
+		// appear later in the archive are considered as well.
+		const size_t step = count > 32 ? count / 32 : 1;
+		std::vector<size_t> sample;
+		for( size_t index = 0; index < count; index += step ) sample.push_back( index );
+		if( sample.empty() ) continue;
+		for( size_t offset = 0; offset + 1 < stride; ++offset )
+		{
+			const size_t limit = std::min<size_t>( stride - offset, 200 );
+			size_t matches = 0;
+			for( size_t index : sample )
+			{
+				const char* name = nullptr;
+				size_t length = 0;
+				if( !ReadArchiveNameAt( list, total, index * stride + offset, limit, name, length ) ) continue;
+				if( names.count( std::string( name, length ) ) ) ++matches;
+			}
+			if( matches == 0 ) continue;
+			// More matched entry names wins; a smaller stride wins a tie so that a
+			// grid is not split into fewer, larger records.
+			if( matches > bestMatches || ( matches == bestMatches && stride < bestStride ) )
+			{
+				bestMatches = matches;
+				bestStride = stride;
+				bestOffset = offset;
+				bestRecords = count;
+			}
+		}
+	}
+	if( bestMatches == 0 || bestStride == 0 ) return false;
+	layout.stride = bestStride;
+	layout.nameOffset = bestOffset;
+	layout.records = bestRecords;
+	return true;
+}
+
 void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 {
 	if( !ReadArchiveUtf8NameSetting() )
@@ -5831,7 +5963,7 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 	}
 	BYTE* list = static_cast<BYTE*>( ::LocalLock( info ) );
 	const SIZE_T total = list ? ::LocalSize( info ) : 0;
-	if( !list || total < 2 ) { if( list ) ::LocalUnlock( info ); return; }
+	if( !list || total < 32 ) { if( list ) ::LocalUnlock( info ); return; }
 
 	const std::wstring archivePath = Utility::GetWidePath( std::string( ansiPath ) );
 	if( archivePath.empty() )
@@ -5841,13 +5973,23 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		::LocalUnlock( info );
 		return;
 	}
-	// Only the UTF-8-flagged entries matter, and GetArchiveInfo is called several
+	// Only the UTF-8-flagged entries matter and GetArchiveInfo is called several
 	// times per archive, so the scan is cached by path, size and write time.
 	static std::mutex cacheMutex;
-	struct CachedNames { uint64_t size; uint64_t writeTime; std::vector<ZipEntryInfo> entries; };
+	struct CachedNames
+	{
+		uint64_t size;
+		uint64_t writeTime;
+		size_t totalEntries;               // all entries, not only the UTF-8 ones
+		std::vector<ZipEntryInfo> entries; // entries that need a name repair
+		std::set<std::string> allNames;    // every stored entry name, for layout detection
+	};
 	static std::map<std::wstring, CachedNames> cache;
+	const size_t kCacheLimit = 64;
 	WIN32_FILE_ATTRIBUTE_DATA fileInfo = {};
 	std::vector<ZipEntryInfo> entries;
+	std::set<std::string> allNames;
+	size_t totalEntries = 0;
 	{
 		const bool haveInfo = ::GetFileAttributesExW( archivePath.c_str(),
 			GetFileExInfoStandard, &fileInfo ) != FALSE;
@@ -5861,20 +6003,30 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		if( found != cache.end() && found->second.size == size && found->second.writeTime == writeTime )
 		{
 			entries = found->second.entries;
+			allNames = found->second.allNames;
+			totalEntries = found->second.totalEntries;
 		}
 		else
 		{
 			std::vector<ZipEntryInfo> index;
 			if( BuildZipIndex( archivePath, index ) )
 			{
+				totalEntries = index.size();
 				for( const ZipEntryInfo& entry : index )
-					if( ( entry.generalPurposeFlags & 0x0800 ) && !entry.rawName.empty() )
+				{
+					if( entry.rawName.empty() ) continue;
+					allNames.insert( entry.rawName );
+					if( entry.generalPurposeFlags & 0x0800 )
 						entries.push_back( entry );
+				}
 			}
+			if( cache.size() >= kCacheLimit && !cache.empty() ) cache.erase( cache.begin() );
 			CachedNames value;
 			value.size = size;
 			value.writeTime = writeTime;
+			value.totalEntries = totalEntries;
 			value.entries = entries;
+			value.allNames = allNames;
 			cache[archivePath] = value;
 		}
 	}
@@ -5886,28 +6038,45 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		return;
 	}
 
-	int rewritten = 0;
+	// Pre-convert the names once; the same set is used to recognise the name field.
+	std::map<std::string, std::string> replacements;
 	for( const ZipEntryInfo& entry : entries )
 	{
-		if( !( entry.generalPurposeFlags & 0x0800 ) || entry.rawName.empty() ) continue;
 		std::string converted;
 		if( !Utf8NameToCp932( entry.rawName, converted ) ) continue;
-		if( converted.empty() || converted.size() >= 200 || converted == entry.rawName ) continue;
-		for( SIZE_T offset = 0; offset + entry.rawName.size() + 1 <= total; ++offset )
+		if( converted.empty() || converted == entry.rawName ) continue;
+		replacements.emplace( entry.rawName, converted );
+	}
+	ArchiveFileInfoLayout layout;
+	int rewritten = 0;
+	if( !replacements.empty() && totalEntries != 0
+		&& DetectArchiveFileInfoLayout( list, total, totalEntries, allNames, layout )
+		&& layout.nameOffset + 1 < layout.stride )
+	{
+		const size_t limit = std::min<size_t>( layout.stride - layout.nameOffset, 200 );
+		for( size_t index = 0; index < layout.records; ++index )
 		{
-			if( memcmp( list + offset, entry.rawName.data(), entry.rawName.size() ) != 0 ) continue;
-			if( list[offset + entry.rawName.size()] != 0 ) continue;
-			const SIZE_T fieldEnd = std::min<SIZE_T>( offset + 200, total );
-			memset( list + offset, 0, fieldEnd - offset );
-			memcpy( list + offset, converted.data(), converted.size() );
-			ARCHIVE_REWRITE_LOG( "archive_name_rewrite input=[%s] before=[%s] after=[%s]",
-				ansiPath, entry.rawName.c_str(), converted.c_str() );
+			const size_t position = index * layout.stride + layout.nameOffset;
+			const char* name = nullptr;
+			size_t length = 0;
+			if( !ReadArchiveNameAt( list, total, position, limit, name, length ) ) continue;
+			auto found = replacements.find( std::string( name, length ) );
+			if( found == replacements.end() ) continue;
+			const size_t available = std::min<size_t>( limit, total - position );
+			if( found->second.size() >= available ) continue;
+			memset( list + position, 0, available );
+			memcpy( list + position, found->second.data(), found->second.size() );
+			ARCHIVE_REWRITE_LOG( "archive_name_rewrite input=[%s] index=%llu before=[%s] after=[%s]",
+				ansiPath, static_cast<unsigned long long>( index ),
+				found->first.c_str(), found->second.c_str() );
 			++rewritten;
-			break;
 		}
 	}
-	ARCHIVE_REWRITE_LOG( "archive_rewrite_scan total=%llu zip_entries=%llu rewritten=%d",
+	ARCHIVE_REWRITE_LOG( "archive_rewrite_scan total=%llu stride=%llu name_offset=%llu records=%llu zip_entries=%llu rewritten=%d",
 		static_cast<unsigned long long>( total ),
+		static_cast<unsigned long long>( layout.stride ),
+		static_cast<unsigned long long>( layout.nameOffset ),
+		static_cast<unsigned long long>( layout.records ),
 		static_cast<unsigned long long>( entries.size() ), rewritten );
 	::LocalUnlock( info );
 }
@@ -5923,46 +6092,14 @@ int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL 
 		if( !retryPath.empty() )
 			ret = originalGetArchiveInfo( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
 	}
+	// The name repair is a behaviour of every build, so it must not live in the
+	// diagnostic block below.
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
 #if UNICODEHACK_PLUGIN_DEBUG
 	LogPluginPath( "GetArchiveInfo", Buf, retryPath.c_str(), originalResult, ret, "archive" );
 	if( ret != SPI_ALL_RIGHT )
 		LogFailureEvent( "GetArchiveInfo", "archive", Buf, originalResult, ret );
-	// Diagnostic: dump the entry names the archive plugin returned, so the
-	// archive-inner encoding (CP932 vs UTF-8 flagged zips) can be checked from
-	// the log without the UI.
-	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
-		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
-	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
-	{
-		BYTE* list = static_cast<BYTE*>( ::LocalLock( *Inf ) );
-		SIZE_T total = ::LocalSize( *Inf );
-		if( list && total > 0 )
-		{
-			FILE* lf = nullptr;
-			if( Utility::OpenDebugLog( &lf ) )
-			{
-				fprintf( lf, "archive_entries input=[%s] bytes=%llu\n", Buf ? Buf : "<null>",
-					static_cast<unsigned long long>( total ) );
-				// FILEINFO: int method, uint position, compsize, uncompsize, crc,
-				// timestamp, char filename[200] ; entries are packed back to back.
-				const SIZE_T kEntry = 16 + 200;
-				for( SIZE_T offset = 0; offset + kEntry <= total; offset += kEntry )
-				{
-					const BYTE* entry = list + offset;
-					unsigned int compsize = 0, uncompsize = 0;
-					memcpy( &compsize, entry + 4, 4 );
-					memcpy( &uncompsize, entry + 8, 4 );
-					if( compsize == 0 && uncompsize == 0 ) break;
-					char name[201] = {};
-					memcpy( name, entry + 16, 200 );
-					if( !name[0] ) break;
-					fprintf( lf, "  entry name=[%s] comp=%u uncomp=%u\n", name, compsize, uncompsize );
-				}
-				fclose( lf );
-			}
-		}
-		if( list ) ::LocalUnlock( *Inf );
-	}
 #endif
 	return ret;
 }
@@ -6415,23 +6552,42 @@ std::wstring FindFfmpegExecutable()
 
 // Decodes the first frame into the Susie GetPicture representation: a local
 // handle with a BITMAPINFOHEADER and a local handle with bottom-up 24-bit bits.
-bool ExtractVideoFrame( const std::wstring& videoPath, HANDLE* bitmapInfo, HANDLE* bitmapBits )
+struct VideoFrameResult
 {
-	if( !bitmapInfo || !bitmapBits || videoPath.empty() ) return false;
+	bool ok = false;
+	std::vector<BYTE> info;   // BITMAPINFOHEADER
+	std::vector<BYTE> bits;
+};
+
+// Deletes the temporary BMP on every exit path, including early returns.
+struct VideoTempFile
+{
+	std::wstring path;
+	~VideoTempFile() { if( !path.empty() ) ::DeleteFileW( path.c_str() ); }
+};
+
+bool ExtractVideoFrameData( const std::wstring& videoPath, VideoFrameResult& result )
+{
+	result = VideoFrameResult();
+	if( videoPath.empty() ) return false;
 	const std::wstring ffmpeg = FindFfmpegExecutable();
 	if( ffmpeg.empty() ) return false;
 
 	wchar_t tempDirectory[MAX_PATH * 2] = {};
 	if( !::GetTempPathW( _countof( tempDirectory ), tempDirectory ) ) return false;
 	static volatile LONG counter = 0;
-	wchar_t tempFile[MAX_PATH * 2] = {};
-	swprintf_s( tempFile, L"%sleeyes_video_%lu_%ld.bmp", tempDirectory,
-		static_cast<unsigned long>( ::GetCurrentProcessId() ),
-		static_cast<long>( ::InterlockedIncrement( &counter ) ) );
+	VideoTempFile temp;
+	{
+		wchar_t name[MAX_PATH * 2] = {};
+		swprintf_s( name, L"%sleeyes_video_%lu_%ld.bmp", tempDirectory,
+			static_cast<unsigned long>( ::GetCurrentProcessId() ),
+			static_cast<long>( ::InterlockedIncrement( &counter ) ) );
+		temp.path = name;
+	}
 
 	std::wstring command = L"\"" + ffmpeg + L"\" -v error -y -ss 0 -i \"" + videoPath
 		+ L"\" -frames:v 1 -an -vf \"scale='min(320,iw)':-2\" -f image2 -vcodec bmp \""
-		+ tempFile + L"\"";
+		+ temp.path + L"\"";
 	std::vector<wchar_t> commandLine( command.begin(), command.end() );
 	commandLine.push_back( L'\0' );
 
@@ -6447,67 +6603,108 @@ bool ExtractVideoFrame( const std::wstring& videoPath, HANDLE* bitmapInfo, HANDL
 	::CloseHandle( process.hThread );
 	::CloseHandle( process.hProcess );
 
-	HANDLE file = ::CreateFileW( tempFile, GENERIC_READ, FILE_SHARE_READ, nullptr,
+	HANDLE file = ::CreateFileW( temp.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
 		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr );
 	if( file == INVALID_HANDLE_VALUE ) return false;
 	LARGE_INTEGER size = {};
-	bool ok = false;
 	BITMAPFILEHEADER fileHeader = {};
 	BITMAPINFOHEADER infoHeader = {};
 	DWORD read = 0;
-	if( ::GetFileSizeEx( file, &size ) && size.QuadPart > 0 && size.QuadPart < 64 * 1024 * 1024
+	const bool headerOk = ::GetFileSizeEx( file, &size ) && size.QuadPart > 0
+		&& size.QuadPart < 64 * 1024 * 1024
 		&& ::ReadFile( file, &fileHeader, sizeof( fileHeader ), &read, nullptr )
 		&& read == sizeof( fileHeader ) && fileHeader.bfType == 0x4D42
 		&& ::ReadFile( file, &infoHeader, sizeof( infoHeader ), &read, nullptr )
-		&& read == sizeof( infoHeader ) && infoHeader.biSize == sizeof( BITMAPINFOHEADER )
-		&& infoHeader.biBitCount == 24 && infoHeader.biWidth > 0 && infoHeader.biHeight != 0 )
+		&& read == sizeof( infoHeader );
+	if( !headerOk )
 	{
-		const int height = infoHeader.biHeight < 0 ? -infoHeader.biHeight : infoHeader.biHeight;
-		const size_t stride = ( ( static_cast<size_t>( infoHeader.biWidth ) * 3 + 3 ) & ~static_cast<size_t>( 3 ) );
-		const size_t imageBytes = stride * static_cast<size_t>( height );
-		if( imageBytes > 0 && imageBytes < 64 * 1024 * 1024
-			&& static_cast<size_t>( fileHeader.bfOffBits ) + imageBytes <= static_cast<size_t>( size.QuadPart ) )
+		::CloseHandle( file );
+		return false;
+	}
+	// Only plain 24-bit bottom-up bitmaps are handed back; anything else would make
+	// Leeyes read the pixels with the wrong stride or orientation.
+	const bool formatOk = infoHeader.biSize == sizeof( BITMAPINFOHEADER )
+		&& infoHeader.biPlanes == 1
+		&& infoHeader.biBitCount == 24
+		&& infoHeader.biCompression == BI_RGB
+		&& infoHeader.biWidth > 0 && infoHeader.biWidth <= 4096
+		&& infoHeader.biHeight > 0 && infoHeader.biHeight <= 4096;
+	if( !formatOk )
+	{
+		::CloseHandle( file );
+		return false;
+	}
+	const size_t stride = ( static_cast<size_t>( infoHeader.biWidth ) * 3u + 3u ) & ~static_cast<size_t>( 3 );
+	const size_t imageBytes = stride * static_cast<size_t>( infoHeader.biHeight );
+	const bool sizeOk = imageBytes > 0 && imageBytes <= 16u * 1024u * 1024u
+		&& static_cast<uint64_t>( fileHeader.bfOffBits ) + imageBytes <= static_cast<uint64_t>( size.QuadPart );
+	bool ok = false;
+	if( sizeOk )
+	{
+		std::vector<BYTE> bits( imageBytes );
+		if( ::SetFilePointer( file, static_cast<LONG>( fileHeader.bfOffBits ), nullptr, FILE_BEGIN )
+			!= INVALID_SET_FILE_POINTER
+			&& ::ReadFile( file, bits.data(), static_cast<DWORD>( bits.size() ), &read, nullptr )
+			&& read == bits.size() )
 		{
-			HLOCAL infoHandle = ::LocalAlloc( LPTR, sizeof( BITMAPINFOHEADER ) );
-			HLOCAL bitsHandle = ::LocalAlloc( LPTR, imageBytes );
-			if( infoHandle && bitsHandle )
-			{
-				BYTE* bits = static_cast<BYTE*>( ::LocalLock( bitsHandle ) );
-				BITMAPINFOHEADER* info = static_cast<BITMAPINFOHEADER*>( ::LocalLock( infoHandle ) );
-				LONG offset = static_cast<LONG>( fileHeader.bfOffBits );
-				if( bits && info
-					&& ::SetFilePointer( file, offset, nullptr, FILE_BEGIN ) != INVALID_SET_FILE_POINTER
-					&& ::ReadFile( file, bits, static_cast<DWORD>( imageBytes ), &read, nullptr )
-					&& read == imageBytes )
-				{
-					*info = infoHeader;
-					info->biSizeImage = static_cast<DWORD>( imageBytes );
-					*bitmapInfo = infoHandle;
-					*bitmapBits = bitsHandle;
-					ok = true;
-				}
-				if( info ) ::LocalUnlock( infoHandle );
-				if( bits ) ::LocalUnlock( bitsHandle );
-				if( !ok )
-				{
-					::LocalFree( infoHandle );
-					::LocalFree( bitsHandle );
-				}
-			}
-			else
-			{
-				if( infoHandle ) ::LocalFree( infoHandle );
-				if( bitsHandle ) ::LocalFree( bitsHandle );
-			}
+			infoHeader.biSizeImage = static_cast<DWORD>( imageBytes );
+			result.info.assign( reinterpret_cast<const BYTE*>( &infoHeader ),
+				reinterpret_cast<const BYTE*>( &infoHeader ) + sizeof( infoHeader ) );
+			result.bits.swap( bits );
+			ok = true;
 		}
 	}
 	::CloseHandle( file );
-	::DeleteFileW( tempFile );
+	result.ok = ok;
 	return ok;
 }
 
+// Copy the cached frame into the handles Susie expects.
+bool HandOffVideoFrame( const std::vector<BYTE>& info, const std::vector<BYTE>& bits,
+	HANDLE* bitmapInfo, HANDLE* bitmapBits )
+{
+	if( !bitmapInfo || !bitmapBits || info.size() != sizeof( BITMAPINFOHEADER ) || bits.empty() ) return false;
+	HLOCAL infoHandle = ::LocalAlloc( LPTR, info.size() );
+	HLOCAL bitsHandle = ::LocalAlloc( LPTR, bits.size() );
+	if( !infoHandle || !bitsHandle )
+	{
+		if( infoHandle ) ::LocalFree( infoHandle );
+		if( bitsHandle ) ::LocalFree( bitsHandle );
+		return false;
+	}
+	void* infoTarget = ::LocalLock( infoHandle );
+	void* bitsTarget = ::LocalLock( bitsHandle );
+	const bool copied = infoTarget && bitsTarget;
+	if( copied )
+	{
+		memcpy( infoTarget, info.data(), info.size() );
+		memcpy( bitsTarget, bits.data(), bits.size() );
+	}
+	if( infoTarget ) ::LocalUnlock( infoHandle );
+	if( bitsTarget ) ::LocalUnlock( bitsHandle );
+	if( !copied )
+	{
+		::LocalFree( infoHandle );
+		::LocalFree( bitsHandle );
+		return false;
+	}
+	*bitmapInfo = infoHandle;
+	*bitmapBits = bitsHandle;
+	return true;
+}
+
+struct VideoFrameCacheEntry
+{
+	uint64_t size = 0;
+	uint64_t writeTime = 0;
+	bool ok = false;
+	std::vector<BYTE> info;
+	std::vector<BYTE> bits;
+};
+
 // Resolves the ANSI path Leeyes passed (it may be damaged or substituted) and
-// returns the decoded first frame.
+// returns the first frame.  Results, including failures, are cached per file so a
+// folder redraw does not start ffmpeg again for the same video.
 bool VideoThumbnailFallback( const char* ansiPath, HANDLE* bitmapInfo, HANDLE* bitmapBits )
 {
 	if( !ansiPath || !*ansiPath || !bitmapInfo || !bitmapBits ) return false;
@@ -6518,12 +6715,82 @@ bool VideoThumbnailFallback( const char* ansiPath, HANDLE* bitmapInfo, HANDLE* b
 		std::wstring collision;
 		if( Utility::ResolveAnsiPathCollision( std::string( ansiPath ), collision ) ) wide.swap( collision );
 	}
-	if( wide.empty() || ::GetFileAttributesW( wide.c_str() ) == INVALID_FILE_ATTRIBUTES ) return false;
-	const bool ok = ExtractVideoFrame( wide, bitmapInfo, bitmapBits );
+	if( wide.empty() ) return false;
+	WIN32_FILE_ATTRIBUTE_DATA fileInfo = {};
+	if( !::GetFileAttributesExW( wide.c_str(), GetFileExInfoStandard, &fileInfo ) ) return false;
+	const uint64_t size = ( (uint64_t)fileInfo.nFileSizeHigh << 32 ) | fileInfo.nFileSizeLow;
+	const uint64_t writeTime = ( (uint64_t)fileInfo.ftLastWriteTime.dwHighDateTime << 32 )
+		| fileInfo.ftLastWriteTime.dwLowDateTime;
+
+	static std::mutex cacheMutex;
+	static std::map<std::wstring, VideoFrameCacheEntry> cache;
+	static std::deque<std::wstring> order;
+	static size_t cachedBytes = 0;
+	const size_t kCacheEntries = 16;
+	const size_t kCacheBytes = 8u * 1024u * 1024u;
+
+	bool cacheHit = false;
+	VideoFrameCacheEntry candidate;
+	{
+		std::lock_guard<std::mutex> lock( cacheMutex );
+		auto found = cache.find( wide );
+		if( found != cache.end() && found->second.size == size && found->second.writeTime == writeTime )
+		{
+			candidate = found->second;
+			cacheHit = true;
+		}
+	}
+	// A cached failure (or a cached success) avoids running ffmpeg again.
+	if( cacheHit )
+	{
+		if( !candidate.ok ) return false;
+		return HandOffVideoFrame( candidate.info, candidate.bits, bitmapInfo, bitmapBits );
+	}
+
+	VideoFrameResult result;
+	result.ok = ExtractVideoFrameData( wide, result );
+
+	{
+		std::lock_guard<std::mutex> lock( cacheMutex );
+		VideoFrameCacheEntry entry;
+		entry.size = size;
+		entry.writeTime = writeTime;
+		entry.ok = result.ok;
+		if( result.ok )
+		{
+			entry.info = result.info;
+			entry.bits = result.bits;
+		}
+		// Replacing an existing file: drop its old bytes and any stale order entry so
+		// the accounting stays correct and the fresh entry cannot evict itself.
+		auto previous = cache.find( wide );
+		if( previous != cache.end() )
+		{
+			const size_t previousBytes = previous->second.bits.size();
+			cachedBytes -= ( cachedBytes < previousBytes ? cachedBytes : previousBytes );
+			cache.erase( previous );
+			order.erase( std::remove( order.begin(), order.end(), wide ), order.end() );
+		}
+		cachedBytes += entry.bits.size();
+		cache[wide] = entry;
+		order.push_back( wide );
+		while( cache.size() > kCacheEntries || cachedBytes > kCacheBytes )
+		{
+			if( order.empty() ) break;
+			const std::wstring victim = order.front();
+			order.pop_front();
+			auto it = cache.find( victim );
+			if( it == cache.end() ) continue;
+			const size_t victimBytes = it->second.bits.size();
+			cachedBytes -= ( cachedBytes < victimBytes ? cachedBytes : victimBytes );
+			cache.erase( it );
+		}
+	}
 #if UNICODEHACK_PLUGIN_DEBUG
-	if( ok ) LogPluginPath( "GetPictureVideoFrame", ansiPath, "", SPI_OTHER_ERROR, SPI_ALL_RIGHT, "video-frame" );
+	if( result.ok ) LogPluginPath( "GetPictureVideoFrame", ansiPath, "", SPI_OTHER_ERROR, SPI_ALL_RIGHT, "video-frame" );
 #endif
-	return ok;
+	if( !result.ok ) return false;
+	return HandOffVideoFrame( result.info, result.bits, bitmapInfo, bitmapBits );
 }
 
 int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf, long Len, unsigned int Flag,
