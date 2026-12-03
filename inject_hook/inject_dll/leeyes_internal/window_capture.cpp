@@ -187,14 +187,19 @@ void ShutdownWindowCapture()
 {
 	if( ::InterlockedCompareExchange( &gInstalled, 0, 0 ) == 0 ) return;
 	::InterlockedExchange( &gStop, 1 );
-	if( gThread )
+	HANDLE thread = gThread;
+	if( !thread )
 	{
-		// PrintWindow is synchronous; the wait below is bounded so a stuck host
-		// cannot block the unload forever.
-		::WaitForSingleObject( gThread, 5000 );
-		::CloseHandle( gThread );
-		gThread = nullptr;
+		::InterlockedExchange( &gInstalled, 0 );
+		::InterlockedExchange( &gStop, 0 );
+		return;
 	}
+	// PrintWindow is synchronous and has no timeout, so the join can expire.  Keep
+	// the stop request and the installed flag in that case, so the still running
+	// worker is not duplicated by a later install and its handle is not closed.
+	if( ::WaitForSingleObject( thread, 5000 ) != WAIT_OBJECT_0 ) return;
+	::CloseHandle( thread );
+	gThread = nullptr;
 	::InterlockedExchange( &gInstalled, 0 );
 	::InterlockedExchange( &gStop, 0 );
 }

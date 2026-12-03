@@ -483,14 +483,21 @@ void ShutdownThumbnailProbe()
 {
 	if( ::InterlockedCompareExchange( &gInstalled, 0, 0 ) == 0 ) return;
 	::InterlockedExchange( &gStop, 1 );
-	if( gThread )
+	HANDLE thread = gThread;
+	if( !thread )
 	{
-		// The probe waits at most kProbeMessageTimeoutMs per message, so this join
-		// finishes even when the UI thread is stuck.
-		::WaitForSingleObject( gThread, 5000 );
-		::CloseHandle( gThread );
-		gThread = nullptr;
+		::InterlockedExchange( &gInstalled, 0 );
+		::InterlockedExchange( &gStop, 0 );
+		return;
 	}
+	// The worker performs one last pass after the stop request, and every message
+	// waits up to kProbeMessageTimeoutMs, so a stuck UI thread can exceed the join
+	// timeout.  Only a worker that really finished may have its state cleared;
+	// otherwise the stop request and the installed flag stay set so a later install
+	// cannot start a second worker.
+	if( ::WaitForSingleObject( thread, 5000 ) != WAIT_OBJECT_0 ) return;
+	::CloseHandle( thread );
+	gThread = nullptr;
 	::InterlockedExchange( &gInstalled, 0 );
 	::InterlockedExchange( &gStop, 0 );
 }

@@ -7,6 +7,7 @@
 #endif
 
 #include <cstdarg>
+#include <algorithm>
 #include <deque>
 #include <set>
 #include "stdafx.h"
@@ -520,6 +521,9 @@ void RememberSubstitutedWide( const std::wstring& substituted, const std::wstrin
 		if( existing->second == originalLeaf ) return;
 		// Two different originals share this leaf: do not guess any more.
 		gSubstitutedWideLeaves.erase( existing );
+		if( gAmbiguousSubstitutedLeaves.size() >= kSubstitutedWideLimit
+			&& !gAmbiguousSubstitutedLeaves.empty() )
+			gAmbiguousSubstitutedLeaves.erase( gAmbiguousSubstitutedLeaves.begin() );
 		gAmbiguousSubstitutedLeaves.insert( leaf );
 		return;
 	}
@@ -5138,10 +5142,11 @@ bool BuildZipIndex( const std::wstring& path, std::vector<ZipEntryInfo>& entries
 			entry.generalPurposeFlags = ZipU16(header + 8);
 			entry.rawName.assign(reinterpret_cast<const char*>(header + 46), nameLength);
 			// Susie reports the position of the compressed data, so the local header
-			// lengths are needed once to know where that data starts.
+			// lengths are needed once to know where that data starts.  Offset 0 is a
+			// valid local header position (the first entry), so it is read like any
+			// other entry; only a failed read falls back to the central directory.
 			BYTE localHeader[30] = {};
-			if( entry.localHeaderOffset != 0
-				&& ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
+			if( ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
 				&& ZipU32(localHeader) == 0x04034B50u )
 			{
 				entry.dataOffset = entry.localHeaderOffset + 30u
@@ -5895,38 +5900,53 @@ bool ReadArchiveNameAt( const BYTE* list, SIZE_T total, size_t position, size_t 
 }
 
 bool DetectArchiveFileInfoLayout( const BYTE* list, SIZE_T total, size_t entryCount,
-	const std::set<std::string>& targets, ArchiveFileInfoLayout& layout )
+	const std::set<std::string>& names, ArchiveFileInfoLayout& layout )
 {
-	if( !list || total == 0 || entryCount == 0 || targets.empty() ) return false;
-	const size_t candidateCounts[] = { entryCount + 1, entryCount, entryCount + 2 };
+	if( !list || total == 0 || entryCount == 0 || names.empty() ) return false;
+	const size_t candidateCounts[] = { entryCount, entryCount + 1, entryCount + 2 };
+	size_t bestMatches = 0;
+	size_t bestStride = 0;
+	size_t bestOffset = 0;
+	size_t bestRecords = 0;
 	for( size_t count : candidateCounts )
 	{
 		if( count == 0 || total % count != 0 ) continue;
 		const size_t stride = total / count;
-		if( stride < 32 || stride > 4096 ) continue;
-		const size_t sample = std::min<size_t>( count, 8 );
-		size_t bestOffset = SIZE_MAX;
-		size_t bestMatches = 0;
+		if( stride < 32 || stride > 1024 ) continue;
+		// Sample records spread over the whole array, so entries whose names only
+		// appear later in the archive are considered as well.
+		const size_t step = count > 32 ? count / 32 : 1;
+		std::vector<size_t> sample;
+		for( size_t index = 0; index < count; index += step ) sample.push_back( index );
+		if( sample.empty() ) continue;
 		for( size_t offset = 0; offset + 1 < stride; ++offset )
 		{
 			const size_t limit = std::min<size_t>( stride - offset, 200 );
 			size_t matches = 0;
-			for( size_t index = 0; index < sample; ++index )
+			for( size_t index : sample )
 			{
 				const char* name = nullptr;
 				size_t length = 0;
 				if( !ReadArchiveNameAt( list, total, index * stride + offset, limit, name, length ) ) continue;
-				if( targets.count( std::string( name, length ) ) ) ++matches;
+				if( names.count( std::string( name, length ) ) ) ++matches;
 			}
-			if( matches > bestMatches ) { bestMatches = matches; bestOffset = offset; }
+			if( matches == 0 ) continue;
+			// More matched entry names wins; a smaller stride wins a tie so that a
+			// grid is not split into fewer, larger records.
+			if( matches > bestMatches || ( matches == bestMatches && stride < bestStride ) )
+			{
+				bestMatches = matches;
+				bestStride = stride;
+				bestOffset = offset;
+				bestRecords = count;
+			}
 		}
-		if( bestOffset == SIZE_MAX || bestMatches == 0 ) continue;
-		layout.stride = stride;
-		layout.nameOffset = bestOffset;
-		layout.records = count;
-		return true;
 	}
-	return false;
+	if( bestMatches == 0 || bestStride == 0 ) return false;
+	layout.stride = bestStride;
+	layout.nameOffset = bestOffset;
+	layout.records = bestRecords;
+	return true;
 }
 
 void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
@@ -5962,11 +5982,13 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		uint64_t writeTime;
 		size_t totalEntries;               // all entries, not only the UTF-8 ones
 		std::vector<ZipEntryInfo> entries; // entries that need a name repair
+		std::set<std::string> allNames;    // every stored entry name, for layout detection
 	};
 	static std::map<std::wstring, CachedNames> cache;
 	const size_t kCacheLimit = 64;
 	WIN32_FILE_ATTRIBUTE_DATA fileInfo = {};
 	std::vector<ZipEntryInfo> entries;
+	std::set<std::string> allNames;
 	size_t totalEntries = 0;
 	{
 		const bool haveInfo = ::GetFileAttributesExW( archivePath.c_str(),
@@ -5981,6 +6003,7 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		if( found != cache.end() && found->second.size == size && found->second.writeTime == writeTime )
 		{
 			entries = found->second.entries;
+			allNames = found->second.allNames;
 			totalEntries = found->second.totalEntries;
 		}
 		else
@@ -5990,8 +6013,12 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 			{
 				totalEntries = index.size();
 				for( const ZipEntryInfo& entry : index )
-					if( ( entry.generalPurposeFlags & 0x0800 ) && !entry.rawName.empty() )
+				{
+					if( entry.rawName.empty() ) continue;
+					allNames.insert( entry.rawName );
+					if( entry.generalPurposeFlags & 0x0800 )
 						entries.push_back( entry );
+				}
 			}
 			if( cache.size() >= kCacheLimit && !cache.empty() ) cache.erase( cache.begin() );
 			CachedNames value;
@@ -5999,6 +6026,7 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 			value.writeTime = writeTime;
 			value.totalEntries = totalEntries;
 			value.entries = entries;
+			value.allNames = allNames;
 			cache[archivePath] = value;
 		}
 	}
@@ -6012,19 +6040,17 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 
 	// Pre-convert the names once; the same set is used to recognise the name field.
 	std::map<std::string, std::string> replacements;
-	std::set<std::string> targets;
 	for( const ZipEntryInfo& entry : entries )
 	{
 		std::string converted;
 		if( !Utf8NameToCp932( entry.rawName, converted ) ) continue;
 		if( converted.empty() || converted == entry.rawName ) continue;
 		replacements.emplace( entry.rawName, converted );
-		targets.insert( entry.rawName );
 	}
 	ArchiveFileInfoLayout layout;
 	int rewritten = 0;
 	if( !replacements.empty() && totalEntries != 0
-		&& DetectArchiveFileInfoLayout( list, total, totalEntries, targets, layout )
+		&& DetectArchiveFileInfoLayout( list, total, totalEntries, allNames, layout )
 		&& layout.nameOffset + 1 < layout.stride )
 	{
 		const size_t limit = std::min<size_t>( layout.stride - layout.nameOffset, 200 );
@@ -6734,6 +6760,16 @@ bool VideoThumbnailFallback( const char* ansiPath, HANDLE* bitmapInfo, HANDLE* b
 		{
 			entry.info = result.info;
 			entry.bits = result.bits;
+		}
+		// Replacing an existing file: drop its old bytes and any stale order entry so
+		// the accounting stays correct and the fresh entry cannot evict itself.
+		auto previous = cache.find( wide );
+		if( previous != cache.end() )
+		{
+			const size_t previousBytes = previous->second.bits.size();
+			cachedBytes -= ( cachedBytes < previousBytes ? cachedBytes : previousBytes );
+			cache.erase( previous );
+			order.erase( std::remove( order.begin(), order.end(), wide ), order.end() );
 		}
 		cachedBytes += entry.bits.size();
 		cache[wide] = entry;
