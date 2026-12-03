@@ -6,6 +6,7 @@
 #define UNICODEHACK_PLUGIN_DEBUG 0
 #endif
 
+#include <cstdarg>
 #include "stdafx.h"
 #include "../common/path_extension.h"
 #include <../NCodeHook/NCodeHookInstantiation.h>
@@ -31,6 +32,8 @@
 #endif
 #include "leeyes_internal/hook_runtime.h"
 #include "leeyes_internal/alloc_probe.h"
+#include "leeyes_internal/thumbnail_probe.h"
+#include "leeyes_internal/window_capture.h"
 #if UNICODEHACK_PLUGIN_DEBUG
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -484,6 +487,43 @@ bool IsBestFitConversion( const std::wstring& wide, const std::string& ansi )
 	bool ResolveAnsiPathCollision( const std::string& ansiPath, std::wstring& resolved,
 		bool preserveFinalMask = false );
 	
+// Issue #12 Plan A helpers (defined later in this namespace).
+// Display restoration without an ANSI round trip: the drawing code receives the
+// substituted wide name (U+FF0F), so the pair is kept in wide form as well.
+std::map<std::wstring, std::wstring> gSubstitutedWideNames;
+std::mutex gSubstitutedWideMutex;
+
+void RememberSubstitutedWide( const std::wstring& substituted, const std::wstring& original )
+{
+	if( substituted.empty() || original.empty() || substituted == original ) return;
+	std::lock_guard<std::mutex> lock( gSubstitutedWideMutex );
+	gSubstitutedWideNames[substituted] = original;
+	const size_t slash = substituted.find_last_of( L"\\/" );
+	const size_t wideSlash = original.find_last_of( L"\\/" );
+	if( slash != std::wstring::npos && wideSlash != std::wstring::npos )
+		gSubstitutedWideNames[substituted.substr( slash + 1 )] = original.substr( wideSlash + 1 );
+}
+
+bool LookupSubstitutedWide( LPCWSTR text, int length, std::wstring& original )
+{
+	if( !text ) return false;
+	std::wstring key( text, length < 0 ? wcslen( text ) : static_cast<size_t>( length ) );
+	while( !key.empty() && ( key.back() == L' ' || key.back() == L'\0' ) ) key.pop_back();
+	if( key.empty() ) return false;
+	std::lock_guard<std::mutex> lock( gSubstitutedWideMutex );
+	auto found = gSubstitutedWideNames.find( key );
+	if( found == gSubstitutedWideNames.end() ) return false;
+	original = found->second;
+	return true;
+}
+
+bool ReadSubstituteSetting();
+bool HasSubstitutedName( const std::string& ansiPath );
+std::wstring RevertSubstitutedLeaf( const std::wstring& leaf );
+int SubstituteWide( const wchar_t* input, int length, wchar_t* output );
+void RememberSubstitutedWide( const std::wstring& substituted, const std::wstring& original );
+bool LookupSubstitutedWide( LPCWSTR text, int length, std::wstring& original );
+
 std::wstring GetWidePath( std::string Path )
 {
 	// Some callers (including Susie/WIC paths) pass an extended-length prefix
@@ -497,7 +537,9 @@ std::wstring GetWidePath( std::string Path )
 	std::wstring syntheticPath;
 	if( LookupSyntheticPathAlias(Path, syntheticPath) ) return syntheticPath;
 
-	if( Path.find('?') != std::string::npos )
+	const bool substitutedName = Utility::ReadSubstituteSetting()
+		&& Utility::HasSubstitutedName( Path );
+	if( Path.find('?') != std::string::npos || substitutedName )
 	{
 		std::lock_guard<std::mutex> lock(gWidePathCacheMutex);
 		auto it = gWidePathCache.find( Path );
@@ -509,7 +551,8 @@ std::wstring GetWidePath( std::string Path )
 	// against the real directory entries before the legacy wildcard fallback
 	// can return only a parent directory or the first unrelated match.
 	std::wstring collisionPath;
-	if( Path.find('?') != std::string::npos && Path.find('*') == std::string::npos )
+	if( ( Path.find('?') != std::string::npos || substitutedName )
+		&& Path.find('*') == std::string::npos )
 	{
 		if( !ResolveAnsiPathCollision(Path, collisionPath) ) return std::wstring();
 		std::lock_guard<std::mutex> lock(gWidePathCacheMutex);
@@ -810,9 +853,104 @@ bool HasAnsiPathLengthIssue( LPCSTR path )
 	return path && strlen(path) >= MAX_PATH - 1;
 }
 
+// Issue #12: characters that CP932 cannot represent (for example the look-alike
+// slash U+29F8) are converted to '?', which makes the name ambiguous: Leeyes
+// keeps that damaged ANSI name internally, so its thumbnail bookkeeping (and the
+// rename dialog) sees '?' while the real file has the original character.
+//
+// Plan A: on the ANSI conversion boundary, rewrite such characters to a
+// representable stand-in (U+29F8 -> U+FF0F FULLWIDTH SOLIDUS).  Leeyes then has a
+// unique, representable name, and the file API layer maps the stand-in back to
+// the real directory entry.  Disabled by default.
+struct AnsiSubstitution
+{
+	wchar_t from;
+	wchar_t to;
+	const char* utf8From;   // only used for diagnostics
+};
+
+const AnsiSubstitution kAnsiSubstitutions[] =
+{
+	{ L'\x29F8', L'\xFF0F', "U+29F8" },
+};
+
+bool ReadSubstituteSetting()
+{
+	static volatile LONG cached = -1;
+	LONG value = ::InterlockedCompareExchange( &cached, 0, 0 );
+	if( value >= 0 ) return value != 0;
+	int setting = 0;
+	if( gInjectedModule )
+	{
+		char path[MAX_PATH * 2] = {};
+		if( ::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) )
+		{
+			char* dot = strrchr( path, '.' );
+			if( dot )
+			{
+				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "AnsiSubstitute", 0, path );
+			}
+		}
+	}
+	::InterlockedExchange( &cached, setting != 0 ? 1 : 0 );
+	return setting != 0;
+}
+
+// Returns how many wide characters to write into `output` (no NUL included), or
+// -1 when the input does not contain a substituted character.  `output` must have
+// room for `length` characters.
+int SubstituteWide( const wchar_t* input, int length, wchar_t* output )
+{
+	if( !input || !output || length <= 0 ) return -1;
+	bool changed = false;
+	for( int index = 0; index < length; ++index )
+	{
+		wchar_t value = input[index];
+		for( const Utility::AnsiSubstitution& entry : Utility::kAnsiSubstitutions )
+		{
+			if( value == entry.from ) { value = entry.to; changed = true; break; }
+		}
+		output[index] = value;
+	}
+	return changed ? length : -1;
+}
+
+bool IsSubstituteByte( unsigned char value )
+{
+	// 0x815E is CP932 FULLWIDTH SOLIDUS (U+FF0F) in the ANSI path bytes that we
+	// generate for U+29F8.
+	return value == 0x81;
+}
+
+bool HasSubstitutedName( const std::string& ansiPath )
+{
+	for( size_t index = 0; index + 1 < ansiPath.size(); ++index )
+	{
+		if( static_cast<unsigned char>( ansiPath[index] ) == 0x81
+			&& static_cast<unsigned char>( ansiPath[index + 1] ) == 0x5E ) return true;
+	}
+	return false;
+}
+
+// Rewrites the stand-in characters in one path component back to the original
+// ones (U+FF0F -> U+29F8).
+std::wstring RevertSubstitutedLeaf( const std::wstring& leaf )
+{
+	std::wstring reverted = leaf;
+	for( const AnsiSubstitution& entry : kAnsiSubstitutions )
+	{
+		for( size_t index = 0; index < reverted.size(); ++index )
+			if( reverted[index] == entry.to ) reverted[index] = entry.from;
+	}
+	return reverted;
+}
+
 bool NeedsAnsiPathAlias( LPCSTR path )
 {
-	return path && (strchr(path, '?') != nullptr || HasAnsiPathLengthIssue(path) || HasSyntheticAlias(path));
+	if( !path ) return false;
+	if( strchr(path, '?') || HasAnsiPathLengthIssue(path) || HasSyntheticAlias(path) ) return true;
+	return ReadSubstituteSetting() && HasSubstitutedName( path );
 }
 
 // CP932 conversion is lossy: different Unicode characters can produce the same
@@ -867,6 +1005,23 @@ bool ResolveAnsiPathCollision( const std::string& ansiPath, std::wstring& resolv
 		}
 		WIN32_FIND_DATAW data = {};
 		HANDLE h = INVALID_HANDLE_VALUE;
+		// Plan A: the ANSI name uses a stand-in character, so first try the real
+		// spelling (U+FF0F -> U+29F8) before the CP932 best-fit scan.
+		if( !hasQuestion && Utility::ReadSubstituteSetting() )
+		{
+			const std::wstring revertedLeaf = Utility::RevertSubstitutedLeaf( leaf );
+			if( revertedLeaf != leaf )
+			{
+				h = FindFirstFileWLong( current + revertedLeaf, &data );
+				if( h != INVALID_HANDLE_VALUE )
+				{
+					::FindClose( h );
+					current += data.cFileName;
+					offset = end + 1;
+					continue;
+				}
+			}
+		}
 		if( !hasQuestion ) h = FindFirstFileWLong(current + leaf, &data);
 		if( h != INVALID_HANDLE_VALUE )
 		{
@@ -1592,7 +1747,66 @@ extern "C" void __cdecl LeeyesEnumerationDiagnosticSnapshot(const char* stage, D
 		if( inside )
 			return originalWideCharToMultiByte(codePage, flags, input, inputLength, output, outputLength, defaultChar, usedDefault);
 		inside = true;
-		int ret = originalWideCharToMultiByte(codePage, flags, input, inputLength, output, outputLength, defaultChar, usedDefault);
+		// Plan A: give Leeyes a representable name instead of '?' (default off).
+		const wchar_t* effectiveInput = input;
+		int effectiveLength = inputLength;
+		wchar_t substituted[512] = {};
+		int substitutedLength = -1;
+		if( output && Utility::ReadSubstituteSetting() && input )
+		{
+			const int wideLength = inputLength < 0 ? static_cast<int>( wcslen( input ) ) : inputLength;
+			if( wideLength > 0 && wideLength < static_cast<int>( _countof( substituted ) ) )
+			{
+				substitutedLength = Utility::SubstituteWide( input, wideLength, substituted );
+				if( substitutedLength >= 0 )
+				{
+					effectiveInput = substituted;
+					effectiveLength = inputLength < 0 ? -1 : wideLength;
+				}
+			}
+		}
+		int ret = originalWideCharToMultiByte(codePage, flags, effectiveInput, effectiveLength, output, outputLength, defaultChar, usedDefault);
+		if( substitutedLength >= 0 && ret > 1 && output )
+		{
+			// Keep the display correction working: the text hooks map this ANSI name
+			// back to the original Unicode spelling.
+			std::string ansiName( output, static_cast<size_t>( ret ) - ( inputLength < 0 ? 1u : 0u ) );
+			std::wstring wideName( input, static_cast<size_t>( substitutedLength ) );
+			// allowBestFit=true keeps the pair even though the ANSI name has no
+			// '?' (the stand-in character is representable), so the drawing hooks
+			// can restore the original spelling for the list.
+			Utility::RememberLossyDisplayName( ansiName, wideName, true );
+			Utility::RememberSubstitutedWide(
+				std::wstring( substituted, static_cast<size_t>( substitutedLength ) ), wideName );
+		#if defined( _DEBUG ) || defined( UNICODEHACK_PLUGIN_DEBUG )
+			{
+				char logPath[MAX_PATH * 2] = {};
+				if( gInjectedModule && ::GetModuleFileNameA( gInjectedModule, logPath, _countof( logPath ) ) )
+				{
+					char* dot = strrchr( logPath, '.' );
+					if( dot && strcpy_s( dot, _countof( logPath ) - static_cast<size_t>( dot - logPath ), "_substitute_map.txt" ) == 0 )
+					{
+						FILE* lf = nullptr;
+						if( fopen_s( &lf, logPath, "a" ) == 0 && lf )
+						{
+							wchar_t points[128] = {};
+							size_t used = 0;
+							for( size_t c = 0; c < wideName.size() && used + 6 < _countof( points ); ++c )
+								if( wideName[c] >= 0x2000 )
+									used += static_cast<size_t>( swprintf_s( points + used,
+										_countof( points ) - used, L"%04X,", static_cast<unsigned>( wideName[c] ) ) );
+							std::wstring lookup;
+							const bool hit = Utility::LookupLossyDisplayName( ansiName.c_str(), -1, lookup, true, true );
+							fprintf( lf, "map ansi_len=%u codepoints=%ls lookup_hit=%d ansi_has_slash=%d\n",
+								static_cast<unsigned>( ansiName.size() ), points, hit ? 1 : 0,
+								ansiName.find_first_of("\\/") != std::string::npos ? 1 : 0 );
+							fclose( lf );
+						}
+					}
+				}
+			}
+		#endif
+		}
 		if( (codePage == 932 || (codePage == CP_ACP && ::GetACP() == 932))
 			&& input && output && ret > 1 )
 		{
@@ -3794,12 +4008,50 @@ namespace User32
 			|| Utility::HasBestFitDisplayNames();
 	}
 
+	// Issue #12 Plan A: records that a drawing hook restored the original
+	// spelling for a substituted name, which is the evidence that the list is
+	// rendered with the real character while the internal name stays
+	// representable.  Debug builds only; enabled by the AnsiSubstitute setting.
+	void LogSubstitutedDisplay( const char* hook, const std::wstring& wide )
+	{
+	#if defined( _DEBUG ) || defined( UNICODEHACK_PLUGIN_DEBUG )
+		if( wide.find( L'\x29F8' ) == std::wstring::npos ) return;
+		char path[MAX_PATH * 2] = {};
+		if( !gInjectedModule ) return;
+		if( !::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) ) return;
+		char* dot = strrchr( path, '.' );
+		if( !dot ) return;
+		if( strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ),
+			"_display_substitute.txt" ) != 0 ) return;
+		FILE* log = nullptr;
+		if( fopen_s( &log, path, "a, ccs=UTF-8" ) == 0 && log )
+		{
+			// Log code points, not text: the log file is written through the ANSI
+			// code page, which would turn U+29F8 into U+FF0F and hide the result.
+			wchar_t points[256] = {};
+			size_t used = 0;
+			for( size_t index = 0; index < wide.size() && used + 6 < _countof( points ); ++index )
+			{
+				if( wide[index] < 0x2000 ) continue;
+				used += static_cast<size_t>( swprintf_s( points + used,
+					_countof( points ) - used, L"%04X,", static_cast<unsigned>( wide[index] ) ) );
+			}
+			fwprintf( log, L"display_restore hook=%hS codepoints=%ls\n", hook, points );
+			fclose( log );
+		}
+	#endif
+	}
+
 	bool NeedsLossyDisplayLookup( LPCWSTR text, int length )
 	{
 		if( !text ) return false;
 		size_t count = length < 0 ? wcslen(text) : (size_t)length;
-		return wmemchr( text, L'?', count ) != nullptr
-			|| Utility::HasBestFitDisplayNames();
+		if( wmemchr( text, L'?', count ) != nullptr ) return true;
+		if( Utility::HasBestFitDisplayNames() ) return true;
+		// Plan A keeps the original spelling for representable stand-ins, which do
+		// not contain '?'; make the lookup unconditional so the list is drawn with
+		// the real character regardless of when the mapping was recorded.
+		return Utility::ReadSubstituteSetting();
 	}
 
 	int WINAPI DrawTextAHook(HDC dc, LPCSTR text, int length, LPRECT rect, UINT format)
@@ -3824,11 +4076,14 @@ namespace User32
 			return originalDrawTextW ? originalDrawTextW(dc, text, length, rect, format) : 0;
 		std::wstring wide;
 		bool mapped = Utility::LookupLossyDisplayNameW(text, length, wide, true, true);
+		if( !mapped && Utility::ReadSubstituteSetting() )
+			mapped = Utility::LookupSubstitutedWide( text, length, wide );
 	#if UNICODEHACK_PATH_DEBUG
 		LogDisplayProbeW("DrawTextW", text, length, mapped, wide);
 	#endif
 		if( mapped )
 		{
+			LogSubstitutedDisplay( "DrawTextW", wide );
 			return originalDrawTextW ? originalDrawTextW(dc, wide.c_str(), (int)wide.size(), rect, format)
 				: ::DrawTextW(dc, wide.c_str(), (int)wide.size(), rect, format);
 		}
@@ -3864,6 +4119,8 @@ namespace User32
 			return originalDrawTextExW ? originalDrawTextExW(dc, text, length, rect, format, params) : 0;
 		std::wstring wide;
 		bool mapped = Utility::LookupLossyDisplayNameW(text, length, wide, true, true);
+		if( !mapped && Utility::ReadSubstituteSetting() )
+			mapped = Utility::LookupSubstitutedWide( text, length, wide );
 	#if UNICODEHACK_PATH_DEBUG
 		LogDisplayProbeW("DrawTextExW", text, length, mapped, wide);
 	#endif
@@ -4681,6 +4938,8 @@ bool NeedsArchivePathAlias( LPCSTR path )
 {
 	if( !path ) return false;
 	if( strchr(path, '?') ) return true;
+	if( Utility::ReadSubstituteSetting() && Utility::HasSubstitutedName( std::string( path ) ) )
+		return true;
 	if( Utility::HasAnsiPathLengthIssue(path) ) return true;
 	for( const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p; ++p )
 		if( *p >= 0x80 ) return true;
@@ -4755,6 +5014,10 @@ struct ZipEntryInfo
 	uint32_t compressedSize = 0;
 	uint32_t uncompressedSize = 0;
 	uint32_t localHeaderOffset = 0;
+	// Issue #12: needed to repair entry names that the archive stores as UTF-8.
+	uint16_t generalPurposeFlags = 0;
+	uint32_t dataOffset = 0;          // where the compressed data starts
+	std::string rawName;              // name bytes exactly as stored in the archive
 };
 
 bool ReadArchiveRange( HANDLE file, uint64_t offset, void* buffer, size_t size )
@@ -4817,8 +5080,7 @@ bool BuildZipIndex( const std::wstring& path, std::vector<ZipEntryInfo>& entries
 
 	std::vector<BYTE> central(centralSize);
 	ok = ReadArchiveRange(file, centralOffset, central.data(), central.size());
-	::CloseHandle(file);
-	if( !ok ) return false;
+	if( !ok ) { ::CloseHandle(file); return false; }
 
 	size_t cursor = 0;
 	for( uint16_t i = 0; i < count && cursor + 46 <= central.size(); ++i )
@@ -4831,13 +5093,32 @@ bool BuildZipIndex( const std::wstring& path, std::vector<ZipEntryInfo>& entries
 		size_t recordSize = 46ull + nameLength + extraLength + commentLength;
 		if( cursor + recordSize > central.size() ) return false;
 		ZipEntryInfo entry;
-		entry.method = ZipU16(header + 10);
-		entry.compressedSize = ZipU32(header + 20);
-		entry.uncompressedSize = ZipU32(header + 24);
-		entry.localHeaderOffset = ZipU32(header + 42);
-		entries.push_back(entry);
-		cursor += recordSize;
+	entry.method = ZipU16(header + 10);
+	entry.compressedSize = ZipU32(header + 20);
+	entry.uncompressedSize = ZipU32(header + 24);
+	entry.localHeaderOffset = ZipU32(header + 42);
+	entry.generalPurposeFlags = ZipU16(header + 8);
+	entry.rawName.assign(reinterpret_cast<const char*>(header + 46), nameLength);
+	// Susie reports the pressure data position, so the local header lengths are
+	// needed to compute where the data actually starts.
+	BYTE localHeader[30] = {};
+	if( entry.localHeaderOffset != 0
+		&& ReadArchiveRange(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
+		&& ZipU32(localHeader) == 0x04034B50u )
+	{
+		const uint16_t localName = ZipU16(localHeader + 26);
+		const uint16_t localExtra = ZipU16(localHeader + 28);
+		entry.dataOffset = entry.localHeaderOffset + 30u + localName + localExtra;
 	}
+	else
+	{
+		const uint16_t localExtra = ZipU16(header + 30);
+		entry.dataOffset = entry.localHeaderOffset + 30u + nameLength + localExtra;
+	}
+	entries.push_back(entry);
+	cursor += recordSize;
+	}
+	::CloseHandle(file);
 	return entries.size() == count;
 }
 
@@ -5450,6 +5731,187 @@ bool StopImagePluginDiagnosticsAndJoin()
 
 #endif
 
+// ---------------------------------------------------------------------------
+// UTF-8 entry names inside archives (issue #12 follow-up).
+//
+// arc.spi hands entry names back exactly as the archive stores them.  For zip
+// entries written with the UTF-8 flag, Leeyes then decodes those UTF-8 bytes as
+// CP932 and the list shows mojibake.  Rewriting the FILEINFO names to CP932
+// fixes the display, and extraction is unaffected because Leeyes passes the
+// entry *index* (not the name) to GetFile/GetFileData.
+//
+// Only entries whose central directory really has the UTF-8 flag are touched,
+// and only when the plugin returned those bytes verbatim, so plugins that
+// already convert names are left alone.  Enabled by default; set
+// [InternalHook] ArchiveUtf8Names=0 to turn it off.
+bool ReadArchiveUtf8NameSetting()
+{
+	static volatile LONG cached = -1;
+	LONG value = ::InterlockedCompareExchange( &cached, 0, 0 );
+	if( value >= 0 ) return value != 0;
+	int setting = 0;
+	if( gInjectedModule )
+	{
+		char path[MAX_PATH * 2] = {};
+		if( ::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) )
+		{
+			char* dot = strrchr( path, '.' );
+			if( dot )
+			{
+				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "ArchiveUtf8Names", 1, path );
+			}
+		}
+	}
+	::InterlockedExchange( &cached, setting != 0 ? 1 : 0 );
+	return setting != 0;
+}
+
+// UTF-8 -> CP932 with the same stand-ins as the file-name substitution, so a
+// character CP932 cannot represent becomes the look-alike instead of '?'.
+bool Utf8NameToCp932( const std::string& utf8Name, std::string& out )
+{
+	if( utf8Name.empty() ) return false;
+	const int wideLength = ::MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS,
+		utf8Name.data(), static_cast<int>( utf8Name.size() ), nullptr, 0 );
+	if( wideLength <= 0 ) return false;   // not valid UTF-8: leave it alone
+	std::wstring wide( static_cast<size_t>( wideLength ), L'\0' );
+	if( ::MultiByteToWideChar( CP_UTF8, 0, utf8Name.data(), static_cast<int>( utf8Name.size() ),
+		&wide[0], wideLength ) <= 0 ) return false;
+
+	std::wstring stand_in( wide );
+	for( size_t i = 0; i < stand_in.size(); ++i )
+	{
+		for( const Utility::AnsiSubstitution& entry : Utility::kAnsiSubstitutions )
+			if( stand_in[i] == entry.from ) { stand_in[i] = entry.to; break; }
+	}
+
+	const int ansiLength = ::WideCharToMultiByte( 932, 0, stand_in.data(),
+		static_cast<int>( stand_in.size() ), nullptr, 0, nullptr, nullptr );
+	if( ansiLength <= 0 ) return false;
+	std::string converted( static_cast<size_t>( ansiLength ), '\0' );
+	if( ::WideCharToMultiByte( 932, 0, stand_in.data(), static_cast<int>( stand_in.size() ),
+		&converted[0], ansiLength, nullptr, nullptr ) <= 0 ) return false;
+	out.swap( converted );
+	return true;
+}
+
+#if UNICODEHACK_PLUGIN_DEBUG
+void LogArchiveRewrite( const char* format, ... )
+{
+	FILE* lf = nullptr;
+	if( !Utility::OpenDebugLog( &lf ) ) return;
+	char line[512] = {};
+	va_list args;
+	va_start( args, format );
+	_vsnprintf_s( line, _countof( line ), _TRUNCATE, format, args );
+	va_end( args );
+	fprintf( lf, "%s\n", line );
+	fclose( lf );
+}
+#define ARCHIVE_REWRITE_LOG(...) LogArchiveRewrite( __VA_ARGS__ )
+#else
+#define ARCHIVE_REWRITE_LOG(...) ((void)0)
+#endif
+
+// The plugin's FILEINFO layout differs between builds (and LocalSize reports the
+// allocation, not the used size), so the fields are located by searching for the
+// exact name bytes the archive stores, followed by the NUL terminator.
+void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
+{
+	if( !ReadArchiveUtf8NameSetting() )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=setting" );
+		return;
+	}
+	if( !info || !ansiPath )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=args" );
+		return;
+	}
+	BYTE* list = static_cast<BYTE*>( ::LocalLock( info ) );
+	const SIZE_T total = list ? ::LocalSize( info ) : 0;
+	if( !list || total < 2 ) { if( list ) ::LocalUnlock( info ); return; }
+
+	const std::wstring archivePath = Utility::GetWidePath( std::string( ansiPath ) );
+	if( archivePath.empty() )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=zip total=%llu wide=0",
+			static_cast<unsigned long long>( total ) );
+		::LocalUnlock( info );
+		return;
+	}
+	// Only the UTF-8-flagged entries matter, and GetArchiveInfo is called several
+	// times per archive, so the scan is cached by path, size and write time.
+	static std::mutex cacheMutex;
+	struct CachedNames { uint64_t size; uint64_t writeTime; std::vector<ZipEntryInfo> entries; };
+	static std::map<std::wstring, CachedNames> cache;
+	WIN32_FILE_ATTRIBUTE_DATA fileInfo = {};
+	std::vector<ZipEntryInfo> entries;
+	{
+		const bool haveInfo = ::GetFileAttributesExW( archivePath.c_str(),
+			GetFileExInfoStandard, &fileInfo ) != FALSE;
+		const uint64_t size = haveInfo
+			? ( (uint64_t)fileInfo.nFileSizeHigh << 32 ) | fileInfo.nFileSizeLow : 0;
+		const uint64_t writeTime = haveInfo
+			? ( (uint64_t)fileInfo.ftLastWriteTime.dwHighDateTime << 32 )
+				| fileInfo.ftLastWriteTime.dwLowDateTime : 0;
+		std::lock_guard<std::mutex> lock( cacheMutex );
+		auto found = cache.find( archivePath );
+		if( found != cache.end() && found->second.size == size && found->second.writeTime == writeTime )
+		{
+			entries = found->second.entries;
+		}
+		else
+		{
+			std::vector<ZipEntryInfo> index;
+			if( BuildZipIndex( archivePath, index ) )
+			{
+				for( const ZipEntryInfo& entry : index )
+					if( ( entry.generalPurposeFlags & 0x0800 ) && !entry.rawName.empty() )
+						entries.push_back( entry );
+			}
+			CachedNames value;
+			value.size = size;
+			value.writeTime = writeTime;
+			value.entries = entries;
+			cache[archivePath] = value;
+		}
+	}
+	if( entries.empty() )
+	{
+		ARCHIVE_REWRITE_LOG( "archive_rewrite_skip reason=no_utf8_names total=%llu",
+			static_cast<unsigned long long>( total ) );
+		::LocalUnlock( info );
+		return;
+	}
+
+	int rewritten = 0;
+	for( const ZipEntryInfo& entry : entries )
+	{
+		if( !( entry.generalPurposeFlags & 0x0800 ) || entry.rawName.empty() ) continue;
+		std::string converted;
+		if( !Utf8NameToCp932( entry.rawName, converted ) ) continue;
+		if( converted.empty() || converted.size() >= 200 || converted == entry.rawName ) continue;
+		for( SIZE_T offset = 0; offset + entry.rawName.size() + 1 <= total; ++offset )
+		{
+			if( memcmp( list + offset, entry.rawName.data(), entry.rawName.size() ) != 0 ) continue;
+			if( list[offset + entry.rawName.size()] != 0 ) continue;
+			const SIZE_T fieldEnd = std::min<SIZE_T>( offset + 200, total );
+			memset( list + offset, 0, fieldEnd - offset );
+			memcpy( list + offset, converted.data(), converted.size() );
+			ARCHIVE_REWRITE_LOG( "archive_name_rewrite input=[%s] before=[%s] after=[%s]",
+				ansiPath, entry.rawName.c_str(), converted.c_str() );
+			++rewritten;
+			break;
+		}
+	}
+	ARCHIVE_REWRITE_LOG( "archive_rewrite_scan total=%llu zip_entries=%llu rewritten=%d",
+		static_cast<unsigned long long>( total ),
+		static_cast<unsigned long long>( entries.size() ), rewritten );
+	::LocalUnlock( info );
+}
+
 int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL *Inf)
 {
 	auto ret = originalGetArchiveInfo( Buf , Len, Flag, Inf );
@@ -5465,6 +5927,42 @@ int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL 
 	LogPluginPath( "GetArchiveInfo", Buf, retryPath.c_str(), originalResult, ret, "archive" );
 	if( ret != SPI_ALL_RIGHT )
 		LogFailureEvent( "GetArchiveInfo", "archive", Buf, originalResult, ret );
+	// Diagnostic: dump the entry names the archive plugin returned, so the
+	// archive-inner encoding (CP932 vs UTF-8 flagged zips) can be checked from
+	// the log without the UI.
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+	{
+		BYTE* list = static_cast<BYTE*>( ::LocalLock( *Inf ) );
+		SIZE_T total = ::LocalSize( *Inf );
+		if( list && total > 0 )
+		{
+			FILE* lf = nullptr;
+			if( Utility::OpenDebugLog( &lf ) )
+			{
+				fprintf( lf, "archive_entries input=[%s] bytes=%llu\n", Buf ? Buf : "<null>",
+					static_cast<unsigned long long>( total ) );
+				// FILEINFO: int method, uint position, compsize, uncompsize, crc,
+				// timestamp, char filename[200] ; entries are packed back to back.
+				const SIZE_T kEntry = 16 + 200;
+				for( SIZE_T offset = 0; offset + kEntry <= total; offset += kEntry )
+				{
+					const BYTE* entry = list + offset;
+					unsigned int compsize = 0, uncompsize = 0;
+					memcpy( &compsize, entry + 4, 4 );
+					memcpy( &uncompsize, entry + 8, 4 );
+					if( compsize == 0 && uncompsize == 0 ) break;
+					char name[201] = {};
+					memcpy( name, entry + 16, 200 );
+					if( !name[0] ) break;
+					fprintf( lf, "  entry name=[%s] comp=%u uncomp=%u\n", name, compsize, uncompsize );
+				}
+				fclose( lf );
+			}
+		}
+		if( list ) ::LocalUnlock( *Inf );
+	}
 #endif
 	return ret;
 }
@@ -5562,6 +6060,8 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 		if( !retryPath.empty() )
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
 	}
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
 #if UNICODEHACK_PLUGIN_DEBUG
 	LogPluginPath( "GetArchiveInfo", Buf, retryPath.c_str(), originalResult, ret, context->moduleName );
 	if( ret != SPI_ALL_RIGHT )
@@ -5839,6 +6339,193 @@ int __stdcall GetPictureInfoDispatchImpl(ImagePluginCallContext* context, LPSTR 
 	return ret;
 }
 
+// ---------------------------------------------------------------------------
+// Video thumbnails.
+//
+// Leeyes asks the image plugins for a picture of a video file, but the plugin
+// that knows how to read videos (axffmpeg.spi) only exports GetArchiveInfo /
+// GetFile / GetFileInfo: it has no GetPicture, so no video ever gets a
+// thumbnail.  When every image plugin fails on a video path, decode the first
+// frame with the ffmpeg build that ships next to Leeyes and hand it back in the
+// Susie GetPicture format.  Enabled by default; [InternalHook] VideoThumbnail=0
+// turns it off.
+bool ReadVideoThumbnailSetting()
+{
+	static volatile LONG cached = -1;
+	LONG value = ::InterlockedCompareExchange( &cached, 0, 0 );
+	if( value >= 0 ) return value != 0;
+	int setting = 0;
+	if( gInjectedModule )
+	{
+		char path[MAX_PATH * 2] = {};
+		if( ::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) )
+		{
+			char* dot = strrchr( path, '.' );
+			if( dot )
+			{
+				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "VideoThumbnail", 1, path );
+			}
+		}
+	}
+	::InterlockedExchange( &cached, setting != 0 ? 1 : 0 );
+	return setting != 0;
+}
+
+bool IsVideoExtension( const char* path )
+{
+	if( !path ) return false;
+	const char* dot = strrchr( path, '.' );
+	if( !dot || !dot[1] ) return false;
+	static const char* const kVideoExtensions[] =
+	{
+		"webm", "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "mpg", "mpeg",
+		"ogv", "ogm", "3gp", "3g2", "f4v", "mts", "m2ts", "ts", "asf", "rm", "rmvb",
+	};
+	for( const char* extension : kVideoExtensions )
+		if( _stricmp( dot + 1, extension ) == 0 ) return true;
+	return false;
+}
+
+// ffmpeg.exe next to the injected module, else the path configured for
+// axffmpeg.spi (the runtime keeps both next to Leeyes.exe).
+std::wstring FindFfmpegExecutable()
+{
+	wchar_t modulePath[MAX_PATH * 2] = {};
+	if( gInjectedModule && ::GetModuleFileNameW( gInjectedModule, modulePath, _countof( modulePath ) ) )
+	{
+		wchar_t* slash = wcsrchr( modulePath, L'\\' );
+		if( slash )
+		{
+			*slash = L'\0';
+			std::wstring candidate = std::wstring( modulePath ) + L"\\ffmpeg.exe";
+			if( ::GetFileAttributesW( candidate.c_str() ) != INVALID_FILE_ATTRIBUTES ) return candidate;
+			wchar_t iniPath[MAX_PATH * 2] = {};
+			wcscpy_s( iniPath, modulePath );
+			wcscat_s( iniPath, L"\\axffmpeg.spi.ini" );
+			wchar_t configured[MAX_PATH * 2] = {};
+			::GetPrivateProfileStringW( L"axffmpeg", L"ffmpeg", L"", configured,
+				_countof( configured ), iniPath );
+			if( configured[0] && ::GetFileAttributesW( configured ) != INVALID_FILE_ATTRIBUTES )
+				return configured;
+		}
+	}
+	return std::wstring();
+}
+
+// Decodes the first frame into the Susie GetPicture representation: a local
+// handle with a BITMAPINFOHEADER and a local handle with bottom-up 24-bit bits.
+bool ExtractVideoFrame( const std::wstring& videoPath, HANDLE* bitmapInfo, HANDLE* bitmapBits )
+{
+	if( !bitmapInfo || !bitmapBits || videoPath.empty() ) return false;
+	const std::wstring ffmpeg = FindFfmpegExecutable();
+	if( ffmpeg.empty() ) return false;
+
+	wchar_t tempDirectory[MAX_PATH * 2] = {};
+	if( !::GetTempPathW( _countof( tempDirectory ), tempDirectory ) ) return false;
+	static volatile LONG counter = 0;
+	wchar_t tempFile[MAX_PATH * 2] = {};
+	swprintf_s( tempFile, L"%sleeyes_video_%lu_%ld.bmp", tempDirectory,
+		static_cast<unsigned long>( ::GetCurrentProcessId() ),
+		static_cast<long>( ::InterlockedIncrement( &counter ) ) );
+
+	std::wstring command = L"\"" + ffmpeg + L"\" -v error -y -ss 0 -i \"" + videoPath
+		+ L"\" -frames:v 1 -an -vf \"scale='min(320,iw)':-2\" -f image2 -vcodec bmp \""
+		+ tempFile + L"\"";
+	std::vector<wchar_t> commandLine( command.begin(), command.end() );
+	commandLine.push_back( L'\0' );
+
+	STARTUPINFOW startup = {};
+	startup.cb = sizeof( startup );
+	startup.dwFlags = STARTF_USESHOWWINDOW;
+	startup.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION process = {};
+	if( !::CreateProcessW( nullptr, commandLine.data(), nullptr, nullptr, FALSE,
+		CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process ) ) return false;
+	const DWORD wait = ::WaitForSingleObject( process.hProcess, 15000 );
+	if( wait != WAIT_OBJECT_0 ) ::TerminateProcess( process.hProcess, 1 );
+	::CloseHandle( process.hThread );
+	::CloseHandle( process.hProcess );
+
+	HANDLE file = ::CreateFileW( tempFile, GENERIC_READ, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr );
+	if( file == INVALID_HANDLE_VALUE ) return false;
+	LARGE_INTEGER size = {};
+	bool ok = false;
+	BITMAPFILEHEADER fileHeader = {};
+	BITMAPINFOHEADER infoHeader = {};
+	DWORD read = 0;
+	if( ::GetFileSizeEx( file, &size ) && size.QuadPart > 0 && size.QuadPart < 64 * 1024 * 1024
+		&& ::ReadFile( file, &fileHeader, sizeof( fileHeader ), &read, nullptr )
+		&& read == sizeof( fileHeader ) && fileHeader.bfType == 0x4D42
+		&& ::ReadFile( file, &infoHeader, sizeof( infoHeader ), &read, nullptr )
+		&& read == sizeof( infoHeader ) && infoHeader.biSize == sizeof( BITMAPINFOHEADER )
+		&& infoHeader.biBitCount == 24 && infoHeader.biWidth > 0 && infoHeader.biHeight != 0 )
+	{
+		const int height = infoHeader.biHeight < 0 ? -infoHeader.biHeight : infoHeader.biHeight;
+		const size_t stride = ( ( static_cast<size_t>( infoHeader.biWidth ) * 3 + 3 ) & ~static_cast<size_t>( 3 ) );
+		const size_t imageBytes = stride * static_cast<size_t>( height );
+		if( imageBytes > 0 && imageBytes < 64 * 1024 * 1024
+			&& static_cast<size_t>( fileHeader.bfOffBits ) + imageBytes <= static_cast<size_t>( size.QuadPart ) )
+		{
+			HLOCAL infoHandle = ::LocalAlloc( LPTR, sizeof( BITMAPINFOHEADER ) );
+			HLOCAL bitsHandle = ::LocalAlloc( LPTR, imageBytes );
+			if( infoHandle && bitsHandle )
+			{
+				BYTE* bits = static_cast<BYTE*>( ::LocalLock( bitsHandle ) );
+				BITMAPINFOHEADER* info = static_cast<BITMAPINFOHEADER*>( ::LocalLock( infoHandle ) );
+				LONG offset = static_cast<LONG>( fileHeader.bfOffBits );
+				if( bits && info
+					&& ::SetFilePointer( file, offset, nullptr, FILE_BEGIN ) != INVALID_SET_FILE_POINTER
+					&& ::ReadFile( file, bits, static_cast<DWORD>( imageBytes ), &read, nullptr )
+					&& read == imageBytes )
+				{
+					*info = infoHeader;
+					info->biSizeImage = static_cast<DWORD>( imageBytes );
+					*bitmapInfo = infoHandle;
+					*bitmapBits = bitsHandle;
+					ok = true;
+				}
+				if( info ) ::LocalUnlock( infoHandle );
+				if( bits ) ::LocalUnlock( bitsHandle );
+				if( !ok )
+				{
+					::LocalFree( infoHandle );
+					::LocalFree( bitsHandle );
+				}
+			}
+			else
+			{
+				if( infoHandle ) ::LocalFree( infoHandle );
+				if( bitsHandle ) ::LocalFree( bitsHandle );
+			}
+		}
+	}
+	::CloseHandle( file );
+	::DeleteFileW( tempFile );
+	return ok;
+}
+
+// Resolves the ANSI path Leeyes passed (it may be damaged or substituted) and
+// returns the decoded first frame.
+bool VideoThumbnailFallback( const char* ansiPath, HANDLE* bitmapInfo, HANDLE* bitmapBits )
+{
+	if( !ansiPath || !*ansiPath || !bitmapInfo || !bitmapBits ) return false;
+	if( !ReadVideoThumbnailSetting() || !IsVideoExtension( ansiPath ) ) return false;
+	std::wstring wide = Utility::GetWidePath( std::string( ansiPath ) );
+	if( wide.empty() || wide.find( L'?' ) != std::wstring::npos )
+	{
+		std::wstring collision;
+		if( Utility::ResolveAnsiPathCollision( std::string( ansiPath ), collision ) ) wide.swap( collision );
+	}
+	if( wide.empty() || ::GetFileAttributesW( wide.c_str() ) == INVALID_FILE_ATTRIBUTES ) return false;
+	const bool ok = ExtractVideoFrame( wide, bitmapInfo, bitmapBits );
+#if UNICODEHACK_PLUGIN_DEBUG
+	if( ok ) LogPluginPath( "GetPictureVideoFrame", ansiPath, "", SPI_OTHER_ERROR, SPI_ALL_RIGHT, "video-frame" );
+#endif
+	return ok;
+}
+
 int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf, long Len, unsigned int Flag,
 	HANDLE *pHBInfo, HANDLE *pHBm, SPI_PROGRESS PrgressCallback, long Data)
 {
@@ -5849,7 +6536,9 @@ int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf,
 	// Unicode fallback is only needed when the ANSI path is actually damaged.
 	if( !needsAlias )
 	{
-		const int ret = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
+		int ret = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
+		if( ret != SPI_ALL_RIGHT && pathCall
+			&& VideoThumbnailFallback( Buf, pHBInfo, pHBm ) ) ret = SPI_ALL_RIGHT;
 #if UNICODEHACK_PLUGIN_DEBUG
 		RecordImagePluginCall(context, "GetPicture", Buf, Flag, ret);
 #endif
@@ -5873,6 +6562,8 @@ int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf,
 		originalResult = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
 		if( originalResult == SPI_ALL_RIGHT ) ret = originalResult;
 	}
+	if( ret != SPI_ALL_RIGHT && pathCall && VideoThumbnailFallback( Buf, pHBInfo, pHBm ) )
+		ret = SPI_ALL_RIGHT;
 #if UNICODEHACK_PLUGIN_DEBUG
 	RecordImagePluginCall(context, "GetPicture", Buf, Flag, ret);
 #endif
@@ -6517,7 +7208,12 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		// 「プロセス終了時 (lpReserved != NULL) は書き捨ての I/O をしない」という
 		// 判断だけをしている。そのため通常の終了では計測サマリは残らず、値は失敗
 		// レコードと進捗スナップショット（256MB/512MB ごと）側に残る。
-		if( lpReserved == nullptr ) LeeyesInternal::ShutdownAllocProbe();
+		if( lpReserved == nullptr )
+		{
+			LeeyesInternal::ShutdownAllocProbe();
+			LeeyesInternal::ShutdownThumbnailProbe();
+			LeeyesInternal::ShutdownWindowCapture();
+		}
 		#if UNICODEHACK_PLUGIN_DEBUG
 		SusieAM00::StopImagePluginDiagnostics();
 		#endif
