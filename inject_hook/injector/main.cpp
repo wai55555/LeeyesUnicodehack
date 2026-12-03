@@ -2119,6 +2119,12 @@ static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 				::PostMessageW(displayList, WM_MOUSEMOVE, 0, position);
 				for( DWORD click = 0; click < (clickCount ? clickCount : 1); ++click )
 				{
+					if( click > 0 )
+					{
+						// A real double click also delivers WM_LBUTTONDBLCLK; archive
+						// opening listens for it.
+						::PostMessageW(displayList, WM_LBUTTONDBLCLK, MK_LBUTTON, position);
+					}
 					::PostMessageW(displayList, WM_LBUTTONDOWN, MK_LBUTTON, position);
 					::PostMessageW(displayList, WM_LBUTTONUP, 0, position);
 					::Sleep(80);
@@ -2135,6 +2141,40 @@ static int RunBackgroundSweep(DWORD processId, const std::wstring& root,
 				::PostMessageW(displayList, WM_KEYUP, sendKey & 0xFFFF, 0);
 				if( logger ) logger->Write(L"key_sent vk=" + std::to_wstring(sendKey));
 				::Sleep(3000);
+			}
+			{
+				// Navigate through the address bar (for example into an archive).
+				wchar_t address[1024] = {};
+				if( ::GetEnvironmentVariableW(L"LEYEESW_SET_ADDRESS", address, _countof(address)) > 0 )
+				{
+					HWND mainWindow = GetWindowHandle(processId);
+					HWND combo = mainWindow
+						? FindChildByClass(mainWindow, L"TTntComboBox.UnicodeClass") : nullptr;
+					HWND edit = combo ? FindChildByClass(combo, L"Edit") : nullptr;
+					HWND target = edit ? edit : combo;
+					if( target )
+					{
+						::SendMessageW(target, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(address));
+						::PostMessageW(target, WM_KEYDOWN, VK_RETURN, 0);
+						::PostMessageW(target, WM_KEYUP, VK_RETURN, 0);
+						if( logger ) logger->Write(L"address_set text=[" + std::wstring(address) + L"]");
+						::Sleep(4000);
+						// Record the window title as code points: this is the text Leeyes
+						// shows for the opened file, so mojibake or '?' is visible here.
+						wchar_t title[512] = {};
+						if( mainWindow ) ::GetWindowTextW(mainWindow, title, _countof(title));
+						std::wstring points;
+						for( size_t i = 0; title[i] && points.size() < 400; ++i )
+						{
+							if( title[i] < 0x2000 ) continue;
+							wchar_t hex[8] = {};
+							swprintf_s(hex, L"%04X,", static_cast<unsigned>(title[i]));
+							points += hex;
+						}
+						if( logger ) logger->Write(L"window_title_codepoints=[" + points + L"]");
+					}
+					else if( logger ) logger->Write(L"address_set target_missing");
+				}
 			}
 			const DWORD sendCommand = ReadSweepNumber(TEXT("LEYEESW_SEND_COMMAND"), 0, 0);
 			if( sendCommand != 0 )

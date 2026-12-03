@@ -5723,6 +5723,40 @@ int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL 
 	LogPluginPath( "GetArchiveInfo", Buf, retryPath.c_str(), originalResult, ret, "archive" );
 	if( ret != SPI_ALL_RIGHT )
 		LogFailureEvent( "GetArchiveInfo", "archive", Buf, originalResult, ret );
+	// Diagnostic: dump the entry names the archive plugin returned, so the
+	// archive-inner encoding (CP932 vs UTF-8 flagged zips) can be checked from
+	// the log without the UI.
+	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
+	{
+		BYTE* list = static_cast<BYTE*>( ::LocalLock( *Inf ) );
+		SIZE_T total = ::LocalSize( *Inf );
+		if( list && total > 0 )
+		{
+			FILE* lf = nullptr;
+			if( Utility::OpenDebugLog( &lf ) )
+			{
+				fprintf( lf, "archive_entries input=[%s] bytes=%llu\n", Buf ? Buf : "<null>",
+					static_cast<unsigned long long>( total ) );
+				// FILEINFO: int method, uint position, compsize, uncompsize, crc,
+				// timestamp, char filename[200] ; entries are packed back to back.
+				const SIZE_T kEntry = 16 + 200;
+				for( SIZE_T offset = 0; offset + kEntry <= total; offset += kEntry )
+				{
+					const BYTE* entry = list + offset;
+					unsigned int compsize = 0, uncompsize = 0;
+					memcpy( &compsize, entry + 4, 4 );
+					memcpy( &uncompsize, entry + 8, 4 );
+					if( compsize == 0 && uncompsize == 0 ) break;
+					char name[201] = {};
+					memcpy( name, entry + 16, 200 );
+					if( !name[0] ) break;
+					fprintf( lf, "  entry name=[%s] comp=%u uncomp=%u\n", name, compsize, uncompsize );
+				}
+				fclose( lf );
+			}
+		}
+		if( list ) ::LocalUnlock( *Inf );
+	}
 #endif
 	return ret;
 }
