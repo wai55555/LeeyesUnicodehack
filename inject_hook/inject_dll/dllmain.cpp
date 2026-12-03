@@ -6096,6 +6096,192 @@ int __stdcall GetPictureInfoDispatchImpl(ImagePluginCallContext* context, LPSTR 
 	return ret;
 }
 
+// ---------------------------------------------------------------------------
+// Video thumbnails.
+//
+// Leeyes asks the image plugins for a picture of a video file, but the plugin
+// that knows how to read videos (axffmpeg.spi) only exports GetArchiveInfo /
+// GetFile / GetFileInfo: it has no GetPicture, so no video ever gets a
+// thumbnail.  When every image plugin fails on a video path, decode the first
+// frame with the ffmpeg build that ships next to Leeyes and hand it back in the
+// Susie GetPicture format.  Disabled by default ([InternalHook] VideoThumbnail).
+bool ReadVideoThumbnailSetting()
+{
+	static volatile LONG cached = -1;
+	LONG value = ::InterlockedCompareExchange( &cached, 0, 0 );
+	if( value >= 0 ) return value != 0;
+	int setting = 0;
+	if( gInjectedModule )
+	{
+		char path[MAX_PATH * 2] = {};
+		if( ::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) )
+		{
+			char* dot = strrchr( path, '.' );
+			if( dot )
+			{
+				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "VideoThumbnail", 0, path );
+			}
+		}
+	}
+	::InterlockedExchange( &cached, setting != 0 ? 1 : 0 );
+	return setting != 0;
+}
+
+bool IsVideoExtension( const char* path )
+{
+	if( !path ) return false;
+	const char* dot = strrchr( path, '.' );
+	if( !dot || !dot[1] ) return false;
+	static const char* const kVideoExtensions[] =
+	{
+		"webm", "mp4", "m4v", "mkv", "avi", "mov", "wmv", "flv", "mpg", "mpeg",
+		"ogv", "ogm", "3gp", "3g2", "f4v", "mts", "m2ts", "ts", "asf", "rm", "rmvb",
+	};
+	for( const char* extension : kVideoExtensions )
+		if( _stricmp( dot + 1, extension ) == 0 ) return true;
+	return false;
+}
+
+// ffmpeg.exe next to the injected module, else the path configured for
+// axffmpeg.spi (the runtime keeps both next to Leeyes.exe).
+std::wstring FindFfmpegExecutable()
+{
+	wchar_t modulePath[MAX_PATH * 2] = {};
+	if( gInjectedModule && ::GetModuleFileNameW( gInjectedModule, modulePath, _countof( modulePath ) ) )
+	{
+		wchar_t* slash = wcsrchr( modulePath, L'\\' );
+		if( slash )
+		{
+			*slash = L'\0';
+			std::wstring candidate = std::wstring( modulePath ) + L"\\ffmpeg.exe";
+			if( ::GetFileAttributesW( candidate.c_str() ) != INVALID_FILE_ATTRIBUTES ) return candidate;
+			wchar_t iniPath[MAX_PATH * 2] = {};
+			wcscpy_s( iniPath, modulePath );
+			wcscat_s( iniPath, L"\\axffmpeg.spi.ini" );
+			wchar_t configured[MAX_PATH * 2] = {};
+			::GetPrivateProfileStringW( L"axffmpeg", L"ffmpeg", L"", configured,
+				_countof( configured ), iniPath );
+			if( configured[0] && ::GetFileAttributesW( configured ) != INVALID_FILE_ATTRIBUTES )
+				return configured;
+		}
+	}
+	return std::wstring();
+}
+
+// Decodes the first frame into the Susie GetPicture representation: a local
+// handle with a BITMAPINFOHEADER and a local handle with bottom-up 24-bit bits.
+bool ExtractVideoFrame( const std::wstring& videoPath, HANDLE* bitmapInfo, HANDLE* bitmapBits )
+{
+	if( !bitmapInfo || !bitmapBits || videoPath.empty() ) return false;
+	const std::wstring ffmpeg = FindFfmpegExecutable();
+	if( ffmpeg.empty() ) return false;
+
+	wchar_t tempDirectory[MAX_PATH * 2] = {};
+	if( !::GetTempPathW( _countof( tempDirectory ), tempDirectory ) ) return false;
+	static volatile LONG counter = 0;
+	wchar_t tempFile[MAX_PATH * 2] = {};
+	swprintf_s( tempFile, L"%sleeyes_video_%lu_%ld.bmp", tempDirectory,
+		static_cast<unsigned long>( ::GetCurrentProcessId() ),
+		static_cast<long>( ::InterlockedIncrement( &counter ) ) );
+
+	std::wstring command = L"\"" + ffmpeg + L"\" -v error -y -ss 0 -i \"" + videoPath
+		+ L"\" -frames:v 1 -an -vf \"scale='min(320,iw)':-2\" -f image2 -vcodec bmp \""
+		+ tempFile + L"\"";
+	std::vector<wchar_t> commandLine( command.begin(), command.end() );
+	commandLine.push_back( L'\0' );
+
+	STARTUPINFOW startup = {};
+	startup.cb = sizeof( startup );
+	startup.dwFlags = STARTF_USESHOWWINDOW;
+	startup.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION process = {};
+	if( !::CreateProcessW( nullptr, commandLine.data(), nullptr, nullptr, FALSE,
+		CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process ) ) return false;
+	const DWORD wait = ::WaitForSingleObject( process.hProcess, 15000 );
+	if( wait != WAIT_OBJECT_0 ) ::TerminateProcess( process.hProcess, 1 );
+	::CloseHandle( process.hThread );
+	::CloseHandle( process.hProcess );
+
+	HANDLE file = ::CreateFileW( tempFile, GENERIC_READ, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr );
+	if( file == INVALID_HANDLE_VALUE ) return false;
+	LARGE_INTEGER size = {};
+	bool ok = false;
+	BITMAPFILEHEADER fileHeader = {};
+	BITMAPINFOHEADER infoHeader = {};
+	DWORD read = 0;
+	if( ::GetFileSizeEx( file, &size ) && size.QuadPart > 0 && size.QuadPart < 64 * 1024 * 1024
+		&& ::ReadFile( file, &fileHeader, sizeof( fileHeader ), &read, nullptr )
+		&& read == sizeof( fileHeader ) && fileHeader.bfType == 0x4D42
+		&& ::ReadFile( file, &infoHeader, sizeof( infoHeader ), &read, nullptr )
+		&& read == sizeof( infoHeader ) && infoHeader.biSize == sizeof( BITMAPINFOHEADER )
+		&& infoHeader.biBitCount == 24 && infoHeader.biWidth > 0 && infoHeader.biHeight != 0 )
+	{
+		const int height = infoHeader.biHeight < 0 ? -infoHeader.biHeight : infoHeader.biHeight;
+		const size_t stride = ( ( static_cast<size_t>( infoHeader.biWidth ) * 3 + 3 ) & ~static_cast<size_t>( 3 ) );
+		const size_t imageBytes = stride * static_cast<size_t>( height );
+		if( imageBytes > 0 && imageBytes < 64 * 1024 * 1024
+			&& static_cast<size_t>( fileHeader.bfOffBits ) + imageBytes <= static_cast<size_t>( size.QuadPart ) )
+		{
+			HLOCAL infoHandle = ::LocalAlloc( LPTR, sizeof( BITMAPINFOHEADER ) );
+			HLOCAL bitsHandle = ::LocalAlloc( LPTR, imageBytes );
+			if( infoHandle && bitsHandle )
+			{
+				BYTE* bits = static_cast<BYTE*>( ::LocalLock( bitsHandle ) );
+				BITMAPINFOHEADER* info = static_cast<BITMAPINFOHEADER*>( ::LocalLock( infoHandle ) );
+				LONG offset = static_cast<LONG>( fileHeader.bfOffBits );
+				if( bits && info
+					&& ::SetFilePointer( file, offset, nullptr, FILE_BEGIN ) != INVALID_SET_FILE_POINTER
+					&& ::ReadFile( file, bits, static_cast<DWORD>( imageBytes ), &read, nullptr )
+					&& read == imageBytes )
+				{
+					*info = infoHeader;
+					info->biSizeImage = static_cast<DWORD>( imageBytes );
+					*bitmapInfo = infoHandle;
+					*bitmapBits = bitsHandle;
+					ok = true;
+				}
+				if( info ) ::LocalUnlock( infoHandle );
+				if( bits ) ::LocalUnlock( bitsHandle );
+				if( !ok )
+				{
+					::LocalFree( infoHandle );
+					::LocalFree( bitsHandle );
+				}
+			}
+			else
+			{
+				if( infoHandle ) ::LocalFree( infoHandle );
+				if( bitsHandle ) ::LocalFree( bitsHandle );
+			}
+		}
+	}
+	::CloseHandle( file );
+	::DeleteFileW( tempFile );
+	return ok;
+}
+
+// Resolves the ANSI path Leeyes passed (it may be damaged or substituted) and
+// returns the decoded first frame.
+bool VideoThumbnailFallback( const char* ansiPath, HANDLE* bitmapInfo, HANDLE* bitmapBits )
+{
+	if( !ansiPath || !*ansiPath || !bitmapInfo || !bitmapBits ) return false;
+	if( !ReadVideoThumbnailSetting() || !IsVideoExtension( ansiPath ) ) return false;
+	std::wstring wide = Utility::GetWidePath( std::string( ansiPath ) );
+	if( wide.empty() || wide.find( L'?' ) != std::wstring::npos )
+	{
+		std::wstring collision;
+		if( Utility::ResolveAnsiPathCollision( std::string( ansiPath ), collision ) ) wide.swap( collision );
+	}
+	if( wide.empty() || ::GetFileAttributesW( wide.c_str() ) == INVALID_FILE_ATTRIBUTES ) return false;
+	const bool ok = ExtractVideoFrame( wide, bitmapInfo, bitmapBits );
+#if UNICODEHACK_PLUGIN_DEBUG
+	if( ok ) LogPluginPath( "GetPictureVideoFrame", ansiPath, "", SPI_OTHER_ERROR, SPI_ALL_RIGHT, "video-frame" );
+#endif
+	return ok;
+}
+
 int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf, long Len, unsigned int Flag,
 	HANDLE *pHBInfo, HANDLE *pHBm, SPI_PROGRESS PrgressCallback, long Data)
 {
@@ -6106,7 +6292,9 @@ int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf,
 	// Unicode fallback is only needed when the ANSI path is actually damaged.
 	if( !needsAlias )
 	{
-		const int ret = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
+		int ret = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
+		if( ret != SPI_ALL_RIGHT && pathCall
+			&& VideoThumbnailFallback( Buf, pHBInfo, pHBm ) ) ret = SPI_ALL_RIGHT;
 #if UNICODEHACK_PLUGIN_DEBUG
 		RecordImagePluginCall(context, "GetPicture", Buf, Flag, ret);
 #endif
@@ -6130,6 +6318,8 @@ int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf,
 		originalResult = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
 		if( originalResult == SPI_ALL_RIGHT ) ret = originalResult;
 	}
+	if( ret != SPI_ALL_RIGHT && pathCall && VideoThumbnailFallback( Buf, pHBInfo, pHBm ) )
+		ret = SPI_ALL_RIGHT;
 #if UNICODEHACK_PLUGIN_DEBUG
 	RecordImagePluginCall(context, "GetPicture", Buf, Flag, ret);
 #endif
