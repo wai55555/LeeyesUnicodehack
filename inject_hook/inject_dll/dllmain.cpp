@@ -5742,7 +5742,8 @@ bool StopImagePluginDiagnosticsAndJoin()
 //
 // Only entries whose central directory really has the UTF-8 flag are touched,
 // and only when the plugin returned those bytes verbatim, so plugins that
-// already convert names are left alone.  Disabled by default.
+// already convert names are left alone.  Enabled by default; set
+// [InternalHook] ArchiveUtf8Names=0 to turn it off.
 bool ReadArchiveUtf8NameSetting()
 {
 	static volatile LONG cached = -1;
@@ -5758,7 +5759,7 @@ bool ReadArchiveUtf8NameSetting()
 			if( dot )
 			{
 				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
-				setting = ::GetPrivateProfileIntA( "InternalHook", "ArchiveUtf8Names", 0, path );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "ArchiveUtf8Names", 1, path );
 			}
 		}
 	}
@@ -6346,7 +6347,8 @@ int __stdcall GetPictureInfoDispatchImpl(ImagePluginCallContext* context, LPSTR 
 // GetFile / GetFileInfo: it has no GetPicture, so no video ever gets a
 // thumbnail.  When every image plugin fails on a video path, decode the first
 // frame with the ffmpeg build that ships next to Leeyes and hand it back in the
-// Susie GetPicture format.  Disabled by default ([InternalHook] VideoThumbnail).
+// Susie GetPicture format.  Enabled by default; [InternalHook] VideoThumbnail=0
+// turns it off.
 bool ReadVideoThumbnailSetting()
 {
 	static volatile LONG cached = -1;
@@ -6362,7 +6364,7 @@ bool ReadVideoThumbnailSetting()
 			if( dot )
 			{
 				strcpy_s( dot, _countof( path ) - static_cast<size_t>( dot - path ), ".ini" );
-				setting = ::GetPrivateProfileIntA( "InternalHook", "VideoThumbnail", 0, path );
+				setting = ::GetPrivateProfileIntA( "InternalHook", "VideoThumbnail", 1, path );
 			}
 		}
 	}
