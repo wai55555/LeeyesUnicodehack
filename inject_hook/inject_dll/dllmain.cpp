@@ -103,47 +103,272 @@ volatile LONG gStartupDiagnosticExceptionHandling = 0;
 }
 #endif
 
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+namespace
+{
+void AppendStartupDiagnosticLine( const char* stage, const char* detail )
+{
+	wchar_t path[MAX_PATH] = {};
+	DWORD length = ::GetModuleFileNameW(gInjectedModule, path, _countof(path));
+	if( length == 0 || length >= _countof(path) ) return;
+	wchar_t* slash = wcsrchr(path, L'\\');
+	static const wchar_t name[] = L"Leeyes_startup_diagnostic.txt";
+	if( !slash || static_cast<size_t>(slash + 1 - path) + _countof(name) > _countof(path) ) return;
+	wcscpy_s(slash + 1, _countof(path) - static_cast<size_t>(slash + 1 - path), name);
+	HANDLE file = ::CreateFileW(path, FILE_APPEND_DATA,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if( file == INVALID_HANDLE_VALUE ) return;
+	char line[1536] = {};
+	int count = sprintf_s(line, "tick_ms=%llu pid=%lu tid=%lu source=dll stage=%s %s\r\n",
+		static_cast<unsigned long long>(::GetTickCount64()),
+		static_cast<unsigned long>(::GetCurrentProcessId()),
+		static_cast<unsigned long>(::GetCurrentThreadId()), stage,
+		detail ? detail : "");
+	if( count > 0 )
+	{
+		DWORD written = 0;
+		::WriteFile(file, line, static_cast<DWORD>(count), &written, nullptr);
+	}
+	::CloseHandle(file);
+}
+}
+#endif
+
 extern "C" void StartupDiagnosticLog(const char* stage, const char* detail)
 {
 #if UNICODEHACK_STARTUP_DIAGNOSTICS
 	if( !stage || !gInjectedModule
 		|| ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) == 0
 		|| ::InterlockedCompareExchange(&gStartupDiagnosticWriting, 1, 0) != 0 ) return;
-	wchar_t path[MAX_PATH] = {};
-	DWORD length = ::GetModuleFileNameW(gInjectedModule, path, _countof(path));
-	if( length > 0 && length < _countof(path) )
-	{
-		wchar_t* slash = wcsrchr(path, L'\\');
-		static const wchar_t name[] = L"Leeyes_startup_diagnostic.txt";
-		if( slash && static_cast<size_t>(slash + 1 - path) + _countof(name) <= _countof(path) )
-		{
-			wcscpy_s(slash + 1, _countof(path) - static_cast<size_t>(slash + 1 - path), name);
-			HANDLE file = ::CreateFileW(path, FILE_APPEND_DATA,
-				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-				nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-			if( file != INVALID_HANDLE_VALUE )
-			{
-				char line[1024] = {};
-				int count = sprintf_s(line, "tick_ms=%llu pid=%lu tid=%lu source=dll stage=%s %s\r\n",
-					static_cast<unsigned long long>(::GetTickCount64()),
-					static_cast<unsigned long>(::GetCurrentProcessId()),
-					static_cast<unsigned long>(::GetCurrentThreadId()), stage,
-					detail ? detail : "");
-				if( count > 0 )
-				{
-					DWORD written = 0;
-					::WriteFile(file, line, static_cast<DWORD>(count), &written, nullptr);
-				}
-				::CloseHandle(file);
-			}
-		}
-	}
+	AppendStartupDiagnosticLine(stage, detail);
 	::InterlockedExchange(&gStartupDiagnosticWriting, 0);
 #else
 	(void)stage;
 	(void)detail;
 #endif
 }
+
+// 例外処理の最中に書く行は、上の直列化フラグを使わない。例外の記録中に別の例外が
+// 起きてフラグが立ったままになると、以降の例外が「無かったこと」になるため。
+// 1行は1回の WriteFile で追記し、混在より取りこぼしの回避を優先する。
+extern "C" void StartupDiagnosticLogCritical(const char* stage, const char* detail)
+{
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	if( !stage || !gInjectedModule
+		|| ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) == 0 ) return;
+	AppendStartupDiagnosticLine(stage, detail);
+#else
+	(void)stage;
+	(void)detail;
+#endif
+}
+
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+#pragma comment(lib, "version.lib")
+
+// 起動診断: Leeyes 本体の版と、実際に読まれた Susie プラグイン (.spi) を残す。
+// 版情報を持たないバイナリ（WIC_Loader.spi など）でも識別できるように、
+// バイト数と更新時刻も併記する。値はすべて ANSI の1行に収める。
+namespace StartupInventory
+{
+	bool HostExecutablePath( wchar_t* path, size_t capacity )
+	{
+		if( !path || capacity == 0 ) return false;
+		DWORD length = ::GetModuleFileNameW(nullptr, path, static_cast<DWORD>(capacity));
+		return length > 0 && length < capacity;
+	}
+
+	void AnsiFromWide( const wchar_t* source, char* dest, size_t capacity )
+	{
+		if( !dest || capacity == 0 ) return;
+		dest[0] = '\0';
+		if( !source ) return;
+		::WideCharToMultiByte(CP_ACP, 0, source, -1, dest, static_cast<int>(capacity), nullptr, nullptr);
+		dest[capacity - 1] = '\0';
+	}
+
+	// "version=a.b.c.d text=[...] bytes=N mtime=YYYY-MM-DDTHH:MM:SS"
+	void FormatFileIdentity( const wchar_t* path, char* out, size_t capacity )
+	{
+		if( !out || capacity == 0 ) return;
+		out[0] = '\0';
+		if( !path || !path[0] )
+		{
+			strcpy_s(out, capacity, "version=none text=[none] bytes=0 mtime=none");
+			return;
+		}
+		unsigned long long bytes = 0;
+		char stamp[32] = "none";
+		WIN32_FILE_ATTRIBUTE_DATA data = {};
+		if( ::GetFileAttributesExW(path, GetFileExInfoStandard, &data) )
+		{
+			bytes = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+			FILETIME local = {};
+			SYSTEMTIME system = {};
+			if( ::FileTimeToLocalFileTime(&data.ftLastWriteTime, &local)
+				&& ::FileTimeToSystemTime(&local, &system) )
+			{
+				sprintf_s(stamp, "%04u-%02u-%02uT%02u:%02u:%02u",
+					system.wYear, system.wMonth, system.wDay,
+					system.wHour, system.wMinute, system.wSecond);
+			}
+		}
+		char version[64] = "none";
+		char text[128] = "none";
+		DWORD handle = 0;
+		DWORD size = ::GetFileVersionInfoSizeW(path, &handle);
+		// 版情報は小さい。ローダーロック内からも呼ばれるため固定長で扱う。
+		if( size > 0 && size <= 8192 )
+		{
+			BYTE buffer[8192] = {};
+			if( ::GetFileVersionInfoW(path, 0, size, buffer) )
+			{
+				VS_FIXEDFILEINFO* fixed = nullptr;
+				UINT fixedSize = 0;
+				if( ::VerQueryValueW(buffer, L"\\", reinterpret_cast<LPVOID*>(&fixed), &fixedSize)
+					&& fixed && fixedSize >= sizeof(*fixed) && fixed->dwSignature == 0xFEEF04BD )
+				{
+					sprintf_s(version, "%u.%u.%u.%u",
+						fixed->dwFileVersionMS >> 16, fixed->dwFileVersionMS & 0xFFFF,
+						fixed->dwFileVersionLS >> 16, fixed->dwFileVersionLS & 0xFFFF);
+				}
+				struct Translation { WORD language; WORD codePage; };
+				Translation* translations = nullptr;
+				UINT translationSize = 0;
+				if( ::VerQueryValueW(buffer, L"\\VarFileInfo\\Translation",
+						reinterpret_cast<LPVOID*>(&translations), &translationSize)
+					&& translations && translationSize >= sizeof(Translation) )
+				{
+					wchar_t key[64] = {};
+					swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\FileVersion",
+						translations[0].language, translations[0].codePage);
+					LPWSTR value = nullptr;
+					UINT valueSize = 0;
+					if( ::VerQueryValueW(buffer, key, reinterpret_cast<LPVOID*>(&value), &valueSize)
+						&& value && valueSize > 1 )
+						AnsiFromWide(value, text, _countof(text));
+				}
+			}
+		}
+		sprintf_s(out, capacity, "version=%s text=[%s] bytes=%llu mtime=%s",
+			version, text, bytes, stamp);
+	}
+
+	void LogHostBinary()
+	{
+		wchar_t exe[MAX_PATH] = {};
+		if( !HostExecutablePath(exe, _countof(exe)) ) return;
+		char identity[384] = {};
+		FormatFileIdentity(exe, identity, _countof(identity));
+		char detail[1024] = {};
+		sprintf_s(detail, "exe=[%ls] %s", exe, identity);
+		StartupDiagnosticLog("leeyes_binary", detail);
+	}
+
+	// どのビルドの inject_dll.dll が入っているかを、利用者に聞かずに特定する。
+	void LogInjectedDll()
+	{
+		wchar_t path[MAX_PATH] = {};
+		if( !gInjectedModule
+			|| ::GetModuleFileNameW(gInjectedModule, path, _countof(path)) == 0 ) return;
+		char identity[384] = {};
+		FormatFileIdentity(path, identity, _countof(identity));
+		char detail[1024] = {};
+		sprintf_s(detail, "dll=[%ls] %s", path, identity);
+		StartupDiagnosticLog("dll_binary", detail);
+	}
+
+	// Leeyes のフォルダにある .spi を、版・サイズ・更新時刻つきで列挙する。
+	// [Archive] FileName の指定が実在するかも記録する。
+	void LogSpiInventory( const char* archivePlugin )
+	{
+		wchar_t exe[MAX_PATH] = {};
+		if( !HostExecutablePath(exe, _countof(exe)) ) return;
+		wchar_t* slash = wcsrchr(exe, L'\\');
+		if( !slash ) return;
+		slash[1] = L'\0';
+		const std::wstring directory(exe);
+		const std::wstring pattern = directory + L"*.spi";
+		WIN32_FIND_DATAW data = {};
+		HANDLE find = ::FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+			FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+		int count = 0;
+		if( find != INVALID_HANDLE_VALUE )
+		{
+			do
+			{
+				if( data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) continue;
+				const size_t length = wcslen(data.cFileName);
+				if( length < 4 || _wcsicmp(data.cFileName + length - 4, L".spi") != 0 ) continue;
+				if( count >= 64 ) break;
+				++count;
+				char name[260] = {};
+				AnsiFromWide(data.cFileName, name, _countof(name));
+				char identity[384] = {};
+				FormatFileIdentity((directory + data.cFileName).c_str(), identity, _countof(identity));
+				char detail[1024] = {};
+				sprintf_s(detail, "name=[%s] %s", name, identity);
+				StartupDiagnosticLog("spi_file", detail);
+			}
+			while( ::FindNextFileW(find, &data) );
+			::FindClose(find);
+		}
+		char archive[64] = "none";
+		int archivePresent = 0;
+		if( archivePlugin && archivePlugin[0] )
+		{
+			strncpy_s(archive, archivePlugin, _countof(archive) - 1);
+			wchar_t wide[MAX_PATH] = {};
+			if( ::MultiByteToWideChar(CP_ACP, 0, archivePlugin, -1, wide, _countof(wide)) > 0
+				&& ::GetFileAttributesW((directory + wide).c_str()) != INVALID_FILE_ATTRIBUTES )
+				archivePresent = 1;
+		}
+		char summary[256] = {};
+		sprintf_s(summary, "count=%d archive=[%s] archive_present=%d", count, archive, archivePresent);
+		StartupDiagnosticLog("spi_inventory", summary);
+	}
+
+	// Susie プラグインが実際にロードされた時点の記録（ローダー経由）。
+	void LogSpiLoad( const wchar_t* requested, HMODULE module )
+	{
+		if( !requested || ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) == 0 )
+			return;
+		const wchar_t* leaf = wcsrchr(requested, L'\\');
+		leaf = leaf ? leaf + 1 : requested;
+		const size_t length = wcslen(leaf);
+		if( length < 4 || _wcsicmp(leaf + length - 4, L".spi") != 0 ) return;
+		wchar_t path[MAX_PATH] = {};
+		if( module ) ::GetModuleFileNameW(module, path, _countof(path));
+		char name[260] = {};
+		AnsiFromWide(leaf, name, _countof(name));
+		char identity[384] = {};
+		FormatFileIdentity(path[0] ? path : leaf, identity, _countof(identity));
+		char detail[1024] = {};
+		sprintf_s(detail, "name=[%s] base=0x%08lX %s", name,
+			static_cast<unsigned long>(reinterpret_cast<ULONG_PTR>(module)), identity);
+		StartupDiagnosticLog("spi_loaded", detail);
+	}
+
+	// 例外発生アドレスがどのモジュール（.spi を含む）のものかを1行で表す。
+	void FormatAddressModule( ULONG_PTR address, char* out, size_t capacity )
+	{
+		if( !out || capacity == 0 ) return;
+		out[0] = '\0';
+		if( !address ) return;
+		HMODULE module = nullptr;
+		if( !::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+				| GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCSTR>(address), &module) || !module ) return;
+		char modulePath[MAX_PATH] = {};
+		if( !::GetModuleFileNameA(module, modulePath, _countof(modulePath)) ) return;
+		const char* leaf = strrchr(modulePath, '\\');
+		leaf = leaf ? leaf + 1 : modulePath;
+		sprintf_s(out, capacity, "%s+0x%lX", leaf,
+			static_cast<unsigned long>(address - reinterpret_cast<ULONG_PTR>(module)));
+	}
+}
+#endif
 
 #if UNICODEHACK_PLUGIN_DEBUG
 namespace SusieAM00
@@ -3689,6 +3914,14 @@ NTSTATUS NTAPI LdrLoadDllHook( PWCHAR PathToFile, PULONG Flags, PUNICODE_STRING 
 		{
 			return (NTSTATUS)0xC0000135; // STATUS_DLL_NOT_FOUND
 		}
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+		// .spi が読まれた事実とアドレスを起動診断に残す（D&D 落ちの切り分け用）。
+		NTSTATUS status = originalLdrLoadDll( PathToFile, Flags, ModuleFileName, ModuleHandle );
+		if( status >= 0 )
+			StartupInventory::LogSpiLoad( name.c_str(),
+				ModuleHandle ? reinterpret_cast<HMODULE>(*ModuleHandle) : nullptr );
+		return status;
+		#endif
 	}
 	return originalLdrLoadDll( PathToFile, Flags, ModuleFileName, ModuleHandle );
 }
@@ -3696,6 +3929,46 @@ void hookLdrLoadDll()
 {
 	originalLdrLoadDll = nCodeHook.createHookByName("ntdll.dll", "LdrLoadDll", LdrLoadDllHook);
 }
+
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+// 落ちたときに「例外が出たのか」「意図的に終了したのか」を分けるための記録。
+// どちらもログを書いた後は本来の処理へそのまま渡す。
+typedef VOID (WINAPI *ExitProcessFPtr)( UINT );
+ExitProcessFPtr originalExitProcess = nullptr;
+VOID WINAPI ExitProcessHook( UINT exitCode )
+{
+	if( ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) != 0 )
+	{
+		char detail[64] = {};
+		sprintf_s(detail, "exit_code=0x%08lX", static_cast<unsigned long>(exitCode));
+		StartupDiagnosticLog("exit_process", detail);
+	}
+	if( originalExitProcess ) originalExitProcess(exitCode);
+	else ::TerminateProcess(::GetCurrentProcess(), exitCode);
+}
+
+typedef BOOL (WINAPI *TerminateProcessFPtr)( HANDLE, UINT );
+TerminateProcessFPtr originalTerminateProcess = nullptr;
+BOOL WINAPI TerminateProcessHook( HANDLE process, UINT exitCode )
+{
+	if( ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) != 0
+		&& process == ::GetCurrentProcess() )
+	{
+		char detail[64] = {};
+		sprintf_s(detail, "exit_code=0x%08lX", static_cast<unsigned long>(exitCode));
+		StartupDiagnosticLog("terminate_process", detail);
+	}
+	return originalTerminateProcess ? originalTerminateProcess(process, exitCode) : FALSE;
+}
+
+void hookProcessExit()
+{
+	originalExitProcess = nCodeHook.createHookByName("kernel32.dll", "ExitProcess", ExitProcessHook);
+	originalTerminateProcess = nCodeHook.createHookByName("kernelbase.dll", "TerminateProcess", TerminateProcessHook);
+	if( !originalTerminateProcess )
+		originalTerminateProcess = nCodeHook.createHookByName("kernel32.dll", "TerminateProcess", TerminateProcessHook);
+}
+#endif
 
 // Blocking p9np.dll's own load (above) stops its internal bug from running, but components
 // that enumerate ALL registered network providers (mpr.dll, the shell's network-location
@@ -4947,6 +5220,114 @@ void hookDragQueryFileA()
 	#endif
 }
 }
+
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+// ドラッグ＆ドロップそのものを記録する。開始行があって終了行が無ければ、
+// クラッシュは DoDragDrop の内側（ドラッグ中）で起きたことになる。
+namespace DragDiagnostic
+{
+const UINT kStatusBarTextLengthW = WM_USER + 12; // SB_GETTEXTLENGTHW
+const UINT kStatusBarTextW = WM_USER + 13;       // SB_GETTEXTW
+
+bool Enabled()
+{
+	return ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) != 0;
+}
+
+void LogStatusBarPart( HWND statusBar, int part )
+{
+	DWORD_PTR length = 0;
+	if( ::SendMessageTimeoutW(statusBar, kStatusBarTextLengthW,
+			static_cast<WPARAM>(part), 0, SMTO_ABORTIFHUNG, 200, &length) == 0
+		|| (length & 0xFFFF) == 0 ) return;
+	wchar_t text[512] = {};
+	if( ::SendMessageTimeoutW(statusBar, kStatusBarTextW, static_cast<WPARAM>(part),
+			reinterpret_cast<LPARAM>(text), SMTO_ABORTIFHUNG, 200, nullptr) == 0 ) return;
+	if( !text[0] ) return;
+	char ansi[512] = {};
+	StartupInventory::AnsiFromWide(text, ansi, _countof(ansi));
+	char detail[768] = {};
+	sprintf_s(detail, "status_part=%d text=[%s]", part, ansi);
+	StartupDiagnosticLog("drag_context_status", detail);
+}
+
+struct ChildSearch { int parts; };
+
+BOOL CALLBACK FindStatusBar( HWND child, LPARAM parameter )
+{
+	auto* search = reinterpret_cast<ChildSearch*>(parameter);
+	if( !search ) return FALSE;
+	wchar_t className[128] = {};
+	::GetClassNameW(child, className, _countof(className));
+	if( _wcsicmp(className, L"msctls_statusbar32") != 0 ) return TRUE;
+	for( int part = 0; part < 4 && search->parts < 4; ++part, ++search->parts )
+		LogStatusBarPart(child, part);
+	return FALSE;
+}
+
+// ドラッグ開始時点で「どのフォルダ／どの書庫を開いているか」（タイトル）と
+// 「どの項目を掴んだか」（ステータスバー）を残す。利用者に聞かずに済ませるため。
+void LogDragContext()
+{
+	if( !Enabled() ) return;
+	HWND foreground = ::GetForegroundWindow();
+	if( !foreground ) return;
+	DWORD pid = 0;
+	::GetWindowThreadProcessId(foreground, &pid);
+	if( pid != ::GetCurrentProcessId() ) return;
+	wchar_t title[512] = {};
+	if( ::SendMessageTimeoutW(foreground, WM_GETTEXT, _countof(title),
+			reinterpret_cast<LPARAM>(title), SMTO_ABORTIFHUNG, 200, nullptr) != 0 && title[0] )
+	{
+		char ansi[512] = {};
+		StartupInventory::AnsiFromWide(title, ansi, _countof(ansi));
+		char detail[768] = {};
+		sprintf_s(detail, "title=[%s]", ansi);
+		StartupDiagnosticLog("drag_context", detail);
+	}
+	ChildSearch search = {};
+	::EnumChildWindows(foreground, &FindStatusBar, reinterpret_cast<LPARAM>(&search));
+}
+}
+
+typedef HRESULT (STDMETHODCALLTYPE *DoDragDropFPtr)( IDataObject*, IDropSource*, DWORD, LPDWORD );
+DoDragDropFPtr originalDoDragDrop = nullptr;
+
+HRESULT STDMETHODCALLTYPE DoDragDropHook( IDataObject* dataObject, IDropSource* dropSource,
+	DWORD okEffects, LPDWORD effects )
+{
+	const bool enabled = DragDiagnostic::Enabled();
+	if( enabled )
+	{
+		char detail[128] = {};
+		sprintf_s(detail, "ok_effects=0x%08lX", static_cast<unsigned long>(okEffects));
+		StartupDiagnosticLog("drag_begin", detail);
+		DragDiagnostic::LogDragContext();
+	}
+	const ULONGLONG started = ::GetTickCount64();
+	const HRESULT result = originalDoDragDrop
+		? originalDoDragDrop(dataObject, dropSource, okEffects, effects)
+		: E_FAIL;
+	if( enabled )
+	{
+		char detail[256] = {};
+		sprintf_s(detail, "hr=0x%08lX effect=0x%08lX duration_ms=%llu",
+			static_cast<unsigned long>(result),
+			static_cast<unsigned long>(effects ? *effects : 0),
+			static_cast<unsigned long long>(::GetTickCount64() - started));
+		StartupDiagnosticLog("drag_end", detail);
+	}
+	return result;
+}
+
+bool hookDragDiagnostics()
+{
+	originalDoDragDrop = nCodeHook.createHookByName("ole32.dll", "DoDragDrop", DoDragDropHook);
+	if( !originalDoDragDrop )
+		originalDoDragDrop = nCodeHook.createHookByName("combase.dll", "DoDragDrop", DoDragDropHook);
+	return originalDoDragDrop != nullptr;
+}
+#endif
 
 namespace SusieAM00
 {
@@ -7259,15 +7640,19 @@ LONG WINAPI VectoredHandler(PEXCEPTION_POINTERS info)
 		{
 			const CONTEXT* context = info->ContextRecord;
 			ULONG_PTR address = reinterpret_cast<ULONG_PTR>(info->ExceptionRecord->ExceptionAddress);
-			char detail[512] = {};
+			char detail[768] = {};
+			char faultModule[128] = {};
+			StartupInventory::FormatAddressModule(address, faultModule, _countof(faultModule));
 			sprintf_s(detail,
 				"first_chance=%ld code=0x%08lX eip=0x%08lX"
+				" eip_module=[%s]"
 				" eax=0x%08lX ebx=0x%08lX ecx=0x%08lX edx=0x%08lX"
 				" esi=0x%08lX edi=0x%08lX ebp=0x%08lX esp=0x%08lX"
 				" av_address=0x%08lX",
 				ordinal,
 				static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode),
 				static_cast<unsigned long>(address),
+				faultModule,
 				static_cast<unsigned long>(context ? context->Eax : 0),
 				static_cast<unsigned long>(context ? context->Ebx : 0),
 				static_cast<unsigned long>(context ? context->Ecx : 0),
@@ -7294,9 +7679,9 @@ LONG WINAPI VectoredHandler(PEXCEPTION_POINTERS info)
 					used += static_cast<size_t>(added);
 				}
 			}
-			StartupDiagnosticLog("exception", detail);
+			StartupDiagnosticLogCritical("exception", detail);
 		}
-		else if( ordinal == 65 ) StartupDiagnosticLog("exception_limit", "first 64 recorded");
+		else if( ordinal == 65 ) StartupDiagnosticLogCritical("exception_limit", "first 64 recorded");
 	}
 	#endif
 	if( !actionable )
@@ -7409,6 +7794,36 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 			SusieAM00::gImagePluginSummaryEnabled =
 				Profile->Get("Debug", "PluginSummary", UINT()) != 0;
 		#endif
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			// どの Leeyes とどの .spi で起きている報告かを特定するための記録。
+			if( ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) != 0 )
+			{
+				StartupInventory::LogHostBinary();
+				StartupInventory::LogInjectedDll();
+				StartupInventory::LogSpiInventory(ArchivePluginName.c_str());
+				// 有効な設定を1行に残す（利用者に設定を聞かないため）。
+				char config[512] = {};
+				sprintf_s(config,
+					"find_first=%u set_text=%u text_drawing=%u batch_threshold=%u"
+					" delete_batch=%u add_sort=%u tree_mode=%u quiet_ms=%u"
+					" video_thumb=%u archive_utf8=%u trace=%u watch=%u drag_hook=%d",
+					Profile->Get("Option", "HookFindFirstFile", UINT(1)),
+					Profile->Get("Option", "HookSetWindowText", UINT(1)),
+					Profile->Get("Option", "HookTextDrawing", UINT(1)),
+					Profile->Get("InternalHook", "FileMoveBatchThreshold", UINT(32)),
+					Profile->Get("InternalHook", "FileMoveDeleteBatch", UINT(0)),
+					Profile->Get("InternalHook", "FileMoveAddSortBatch", UINT(0)),
+					Profile->Get("InternalHook", "FileMoveTreeBatchMode", UINT(2)),
+					Profile->Get("InternalHook", "FileMoveTreeBatchQuietMs", UINT(300)),
+					Profile->Get("InternalHook", "VideoThumbnail", UINT(1)),
+					Profile->Get("InternalHook", "ArchiveUtf8Names", UINT(1)),
+					Profile->Get("InternalHook", "Trace", UINT(0)),
+					Profile->Get("Debug", "StartupWatch", UINT(0)),
+					hookDragDiagnostics() ? 1 : 0);
+				StartupDiagnosticLog("diagnostic_config", config);
+				Kernel32::hookProcessExit();
+			}
+		#endif
 		}
 
 		if(Profile->Get( "Option", "HookFindFirstFile", 1 ) )
@@ -7475,6 +7890,12 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		// 「プロセス終了時 (lpReserved != NULL) は書き捨ての I/O をしない」という
 		// 判断だけをしている。そのため通常の終了では計測サマリは残らず、値は失敗
 		// レコードと進捗スナップショット（256MB/512MB ごと）側に残る。
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+		// 例外も exit_process も残っていないのにログがここで終わっていれば、
+		// 外部からの強制終了か fast-fail（ExitProcess を経ない終了）を疑う。
+		StartupDiagnosticLog("process_detach",
+			lpReserved != nullptr ? "reason=process_exit" : "reason=freelibrary");
+		#endif
 		if( lpReserved == nullptr )
 		{
 			LeeyesInternal::ShutdownAllocProbe();

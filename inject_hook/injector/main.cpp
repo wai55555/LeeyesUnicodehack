@@ -46,7 +46,33 @@ static std::wstring gSweepDesktopPath;
 
 #if UNICODEHACK_STARTUP_DIAGNOSTICS
 static bool gStartupDiagnosticEnabled = false;
+static bool gStartupWatchEnabled = false;
 static std::wstring gStartupDiagnosticPath;
+
+// 子プロセスの終了コードは、プロセス内のログでは絶対に観測できない
+// （外部からの TerminateProcess、fast-fail、WER による終了など）。
+// launcher 側で待って記録すれば、どの終了経路でも1行残る。
+static const char* DescribeChildExitCode( DWORD code )
+{
+	switch( code )
+	{
+	case 0x00000000: return "normal";
+	case 0x00000001: return "exit_1";
+	case 0x00000002: return "exit_2";
+	case 0x00000003: return "exit_3_abort";
+	case 0xC0000005: return "access_violation";
+	case 0xC0000017: return "no_memory";
+	case 0xC00000FD: return "stack_overflow";
+	case 0xC000013A: return "control_c";
+	case 0xC0000374: return "heap_corruption";
+	case 0xC0000409: return "fast_fail";
+	case 0x40010004: return "debugger_terminated";
+	case 0xFFFFFFFF: return "terminate_minus_one";
+	default: break;
+	}
+	if( (code & 0xFFFFFF00u) == 0x0EEDFA00u ) return "delphi_exception";
+	return "unknown";
+}
 
 static void WriteStartupDiagnostic(const char* stage, const char* detail = "")
 {
@@ -69,6 +95,34 @@ static void WriteStartupDiagnostic(const char* stage, const char* detail = "")
 }
 #else
 static void WriteStartupDiagnostic(const char*, const char* = "") {}
+#endif
+
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+static void WatchChildExit( HANDLE process, unsigned long long launchTick )
+{
+	WriteStartupDiagnostic("child_watch_begin", "launcher waits for the Leeyes exit code");
+	if( !process ) return;
+	// 60秒ごとの生存記録。これが最後の行になっていれば、Leeyes ではなく
+	// launcher 側（と Leeyes の両方）が外部から止められたことになる。
+	for(;;)
+	{
+		const DWORD wait = ::WaitForSingleObject(process, 60000);
+		if( wait == WAIT_OBJECT_0 ) break;
+		if( wait != WAIT_TIMEOUT ) return;
+		char alive[96] = {};
+		sprintf_s(alive, "uptime_ms=%llu",
+			static_cast<unsigned long long>(::GetTickCount64() - launchTick));
+		WriteStartupDiagnostic("child_alive", alive);
+	}
+	DWORD exitCode = 0xFFFFFFFF;
+	if( !::GetExitCodeProcess(process, &exitCode) ) exitCode = 0xFFFFFFFF;
+	char detail[160] = {};
+	sprintf_s(detail, "exit_code=0x%08lX uptime_ms=%llu known=%s",
+		static_cast<unsigned long>(exitCode),
+		static_cast<unsigned long long>(::GetTickCount64() - launchTick),
+		DescribeChildExitCode(exitCode));
+	WriteStartupDiagnostic("child_exit", detail);
+}
 #endif
 
 class SweepLogger
@@ -2529,6 +2583,9 @@ int _tmain(int argc, _TCHAR* argv[])
 	const std::wstring startupIni = std::wstring(current_dir) + L"inject_dll.ini";
 	gStartupDiagnosticEnabled = ::GetPrivateProfileIntW(L"Debug", L"StartupLog", 0,
 		startupIni.c_str()) != 0;
+	gStartupWatchEnabled = gStartupDiagnosticEnabled
+		&& ::GetPrivateProfileIntW(L"Debug", L"StartupWatch", 0, startupIni.c_str()) != 0;
+	const ULONGLONG launchTick = ::GetTickCount64();
 	if( gStartupDiagnosticEnabled )
 	{
 		gStartupDiagnosticPath = std::wstring(current_dir) + L"Leeyes_startup_diagnostic.txt";
@@ -2787,6 +2844,10 @@ int _tmain(int argc, _TCHAR* argv[])
 					static_cast<unsigned long>(idle), mainWindow ? 1 : 0,
 					exited == WAIT_OBJECT_0 ? 1 : 0);
 				WriteStartupDiagnostic("startup_observation", state);
+				// ここから先はユーザーの操作中。終了コードを待って記録する。
+				// 例外も終了APIも残っていない「スッと消える」の切り分けは、
+				// この1行が無いと原理的にできない。
+				if( gStartupWatchEnabled ) WatchChildExit(pInfo.hProcess, launchTick);
 			}
 			#endif
 		}
