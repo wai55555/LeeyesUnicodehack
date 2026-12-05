@@ -63,6 +63,17 @@ bool VerboseLogAllowed()
 	return StartupDiagnosticRedactPathsEnabled() == 0;
 }
 
+bool ReadDisableAllHooksSetting()
+{
+	if( !gInjectedModule ) return false;
+	char modulePath[MAX_PATH * 2] = {};
+	if( !::GetModuleFileNameA(gInjectedModule, modulePath, _countof(modulePath)) ) return false;
+	char* dot = strrchr(modulePath, '.');
+	if( !dot ) return false;
+	strcpy_s(dot, MAX_PATH * 2 - static_cast<size_t>(dot - modulePath), ".ini");
+	return ::GetPrivateProfileIntA("Option", "DisableAllHooks", 0, modulePath) != 0;
+}
+
 bool ReadTraceSetting()
 {
 	if( !VerboseLogAllowed() ) return false;
@@ -88,6 +99,13 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
+	if( ReadDisableAllHooksSetting() )
+	{
+		// 振る舞いを変える内部フック（一覧・ツリー）も A/B では入れない。
+		StartupDiagnosticLog("internal_init_complete", "disabled=hooks_off");
+		gInitializationState.store(2, std::memory_order_release);
+		return;
+	}
 	if( !VerboseLogAllowed() )
 		StartupDiagnosticLog("diagnostic_redaction",
 			"paths_not_logged=1 disabled=[path_debug,batch_log,tree_log,trace,alloc_probe,thumbnail_probe,window_capture]");

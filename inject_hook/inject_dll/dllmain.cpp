@@ -56,6 +56,23 @@ __declspec(dllexport) void dummyExport() {}
 NCodeHookIA32 nCodeHook;
 HMODULE gInjectedModule = nullptr;
 
+// [Option] DisableAllHooks=1 で、振る舞いを変えるフックを一切設置しない。
+// 安全用（p9np 対策）と観測用（例外・終了・ドラッグ記録）だけは残す。
+static bool gDisableAllHooks = false;
+
+static bool ReadDisableAllHooksSetting( HMODULE module )
+{
+	if( !module ) return false;
+	wchar_t path[MAX_PATH] = {};
+	if( ::GetModuleFileNameW(module, path, _countof(path)) == 0 ) return false;
+	wchar_t* dot = wcsrchr(path, L'.');
+	if( !dot ) return false;
+	const size_t remaining = _countof(path) - static_cast<size_t>(dot - path);
+	if( remaining < 5 ) return false;
+	wcscpy_s(dot, remaining, L".ini");
+	return ::GetPrivateProfileIntW(L"Option", L"DisableAllHooks", 0, path) != 0;
+}
+
 #if UNICODEHACK_PATH_DEBUG
 // Optional diagnostic filter; leave unset to avoid logging arbitrary paths.
 bool DebugPathMatches(const wchar_t* path)
@@ -5564,7 +5581,7 @@ BOOL CALLBACK FindStatusBar( HWND child, LPARAM parameter )
 // 「どの項目を掴んだか」（ステータスバー）を残す。利用者に聞かずに済ませるため。
 void LogDragContext()
 {
-	if( !Enabled() ) return;
+	if( !Enabled() || gDisableAllHooks ) return;
 	HWND foreground = ::GetForegroundWindow();
 	if( !foreground ) return;
 	DWORD pid = 0;
@@ -6809,6 +6826,18 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		static_cast<unsigned long long>( layout.nameOffset ),
 		static_cast<unsigned long long>( layout.records ),
 		static_cast<unsigned long long>( entries.size() ), rewritten );
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	if( rewritten > 0 )
+	{
+		char detail[256] = {};
+		sprintf_s(detail, "stride=%llu offset=%llu records=%llu zip_entries=%llu rewritten=%d",
+			static_cast<unsigned long long>( layout.stride ),
+			static_cast<unsigned long long>( layout.nameOffset ),
+			static_cast<unsigned long long>( layout.records ),
+			static_cast<unsigned long long>( entries.size() ), rewritten );
+		StartupDiagnosticLog( "archive_layout", detail );
+	}
+#endif
 	::LocalUnlock( info );
 }
 
@@ -7812,6 +7841,57 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 	return thunk ? reinterpret_cast<FARPROC>(thunk) : original;
 }
 
+	// [InternalHook] ArchiveHookPlugins で書庫プラグインの allowlist を上書きできる。
+	// 未設定なら arc.spi / ax7z.spi / axpdf.spi / axffmpeg.spi のみ。
+	const std::vector<std::string>& ArchiveHookPlugins()
+	{
+		static const std::vector<std::string> names = []()
+		{
+			std::vector<std::string> list;
+			std::string configured;
+			if( gInjectedModule )
+			{
+				char iniPath[MAX_PATH] = {};
+				if( ::GetModuleFileNameA(gInjectedModule, iniPath, _countof(iniPath)) )
+				{
+					char* dot = strrchr(iniPath, '.');
+					if( dot && strcpy_s(dot, _countof(iniPath) - static_cast<size_t>(dot - iniPath), ".ini") == 0 )
+					{
+						char buffer[256] = {};
+						if( ::GetPrivateProfileStringA("InternalHook", "ArchiveHookPlugins", "",
+							buffer, _countof(buffer), iniPath) > 0 )
+							configured = buffer;
+					}
+				}
+			}
+			// "-" は「書庫プラグインを一切ラップしない」の意味。
+			if( configured == "-" ) return list;
+			if( configured.empty() ) configured = "arc.spi,ax7z.spi,axpdf.spi,axffmpeg.spi";
+			size_t start = 0;
+			while( start <= configured.size() )
+			{
+				const size_t comma = configured.find(',', start);
+				const size_t end = comma == std::string::npos ? configured.size() : comma;
+				std::string name = configured.substr(start, end - start);
+				while( !name.empty() && (name.front() == ' ' || name.front() == '\t') ) name.erase(name.begin());
+				while( !name.empty() && (name.back() == ' ' || name.back() == '\t') ) name.pop_back();
+				if( !name.empty() ) list.push_back(name);
+				if( comma == std::string::npos ) break;
+				start = comma + 1;
+			}
+			return list;
+		}();
+		return names;
+	}
+
+	bool IsArchiveModuleName( const char* moduleFileName )
+	{
+		if( !moduleFileName ) return false;
+		for( const auto& name : ArchiveHookPlugins() )
+			if( _stricmp(name.c_str(), moduleFileName) == 0 ) return true;
+		return false;
+	}
+
 	FARPROC WINAPI GetProcAddressHook(    _In_ HMODULE hModule,    _In_ LPCSTR lpProcName 	)
 	{
 		auto ret = originalGetProcAddress( hModule, lpProcName );
@@ -7830,10 +7910,7 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 		const char* moduleExtension = strrchr(moduleFileName, '.');
 		const bool isTargetImagePlugin = isImageProc && moduleExtension
 			&& _stricmp(moduleExtension, ".spi") == 0;
-		const bool isKnownArchiveModule = _stricmp(moduleFileName, "arc.spi") == 0
-			|| _stricmp(moduleFileName, "ax7z.spi") == 0
-			|| _stricmp(moduleFileName, "axpdf.spi") == 0
-			|| _stricmp(moduleFileName, "axffmpeg.spi") == 0;
+		const bool isKnownArchiveModule = IsArchiveModuleName(moduleFileName);
 		const bool isArchiveProbe = procNameIsString && strcmp(lpProcName, "IsSupported") == 0
 			&& isKnownArchiveModule;
 		const bool isArchiveProc = isArchiveEntryProc || isArchiveProbe;
@@ -8113,11 +8190,13 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 	{
 	case DLL_PROCESS_ATTACH:
 		gInjectedModule = hModule;
+		gDisableAllHooks = ReadDisableAllHooksSetting(hModule);
 		// install first, before anything else has a chance to trigger p9np's load
+		// これら3つは p9np.dll のクラッシュ回避で、A/B でも常に必要。
 		Kernel32::hookLoadLibrary();
 		Kernel32::hookLdrLoadDll();
 		Kernel32::hookRegQueryValueExW();
-		Kernel32::hookPathConversions();
+		if( !gDisableAllHooks ) Kernel32::hookPathConversions();
 	#if UNICODEHACK_PLUGIN_DEBUG
 		AddVectoredExceptionHandler(1, Diagnostics::VectoredHandler);
 		std::set_terminate(Diagnostics::OnTerminate);
@@ -8160,7 +8239,8 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 				sprintf_s(config,
 					"find_first=%u set_text=%u text_drawing=%u batch_threshold=%u"
 					" delete_batch=%u add_sort=%u tree_mode=%u quiet_ms=%u"
-					" video_thumb=%u archive_utf8=%u trace=%u watch=%u drag_hook=%d",
+					" video_thumb=%u archive_utf8=%u trace=%u watch=%u drag_hook=%d"
+					" hooks_disabled=%d",
 					Profile->Get("Option", "HookFindFirstFile", UINT(1)),
 					Profile->Get("Option", "HookSetWindowText", UINT(1)),
 					Profile->Get("Option", "HookTextDrawing", UINT(1)),
@@ -8173,13 +8253,35 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 					Profile->Get("InternalHook", "ArchiveUtf8Names", UINT(1)),
 					Profile->Get("InternalHook", "Trace", UINT(0)),
 					Profile->Get("Debug", "StartupWatch", UINT(0)),
-					hookDragDiagnostics() ? 1 : 0);
+					hookDragDiagnostics() ? 1 : 0,
+					gDisableAllHooks ? 1 : 0);
 				StartupDiagnosticLog("diagnostic_config", config);
+				{
+					std::string plugins;
+					for( const auto& name : SusieAM00::ArchiveHookPlugins() )
+					{
+						if( !plugins.empty() ) plugins += ',';
+						plugins += name;
+					}
+					char listDetail[256] = {};
+					sprintf_s(listDetail, "count=%u list=[%s]",
+						static_cast<unsigned>(SusieAM00::ArchiveHookPlugins().size()),
+						plugins.empty() ? "none" : plugins.c_str());
+					StartupDiagnosticLog("archive_hooks", listDetail);
+				}
 				Kernel32::hookProcessExit();
 			}
 		#endif
 		}
 
+		if( gDisableAllHooks )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			StartupDiagnosticLog("diagnostic_hooks", "disabled=1 reason=DisableAllHooks");
+		#endif
+		}
+		else
+		{
 		if(Profile->Get( "Option", "HookFindFirstFile", 1 ) )
 		{//��������L���ɂ���ƒZ���p�X�ŕ\������邽�ߏ��Ԃ��ς�����茩�h���Ďg���ɂ��������Ƀv���O�C����I�΂Ȃ�
 			Kernel32::hookFindFirstFile();
@@ -8231,6 +8333,7 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		}
 		Shell32::hookDragQueryFileW();
 		Shell32::hookDragQueryFileA();
+		}
 		break;
 	case DLL_THREAD_ATTACH:
 		setlocale(LC_ALL, "Japanese_Japan.932");
