@@ -66,12 +66,15 @@ bool VerboseLogAllowed()
 bool ReadDisableAllHooksSetting()
 {
 	if( !gInjectedModule ) return false;
-	char modulePath[MAX_PATH * 2] = {};
-	if( !::GetModuleFileNameA(gInjectedModule, modulePath, _countof(modulePath)) ) return false;
-	char* dot = strrchr(modulePath, '.');
+	// ANSI 変換を挟むと、CP932 で表せないパスで INI を読めない。
+	wchar_t modulePath[MAX_PATH * 2] = {};
+	if( !::GetModuleFileNameW(gInjectedModule, modulePath, _countof(modulePath)) ) return false;
+	wchar_t* dot = wcsrchr(modulePath, L'.');
 	if( !dot ) return false;
-	strcpy_s(dot, MAX_PATH * 2 - static_cast<size_t>(dot - modulePath), ".ini");
-	return ::GetPrivateProfileIntA("Option", "DisableAllHooks", 0, modulePath) != 0;
+	const size_t remaining = _countof(modulePath) - static_cast<size_t>(dot - modulePath);
+	if( remaining < 5 ) return false;
+	wcscpy_s(dot, remaining, L".ini");
+	return ::GetPrivateProfileIntW(L"Option", L"DisableAllHooks", 0, modulePath) != 0;
 }
 
 bool ReadTraceSetting()

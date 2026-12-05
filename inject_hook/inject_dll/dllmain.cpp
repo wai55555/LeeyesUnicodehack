@@ -6825,7 +6825,7 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 		static_cast<unsigned long long>( layout.stride ),
 		static_cast<unsigned long long>( layout.nameOffset ),
 		static_cast<unsigned long long>( layout.records ),
-		static_cast<unsigned long long>( entries.size() ), rewritten );
+		static_cast<unsigned long long>( totalEntries ), rewritten );
 #if UNICODEHACK_STARTUP_DIAGNOSTICS
 	if( rewritten > 0 )
 	{
@@ -6834,7 +6834,7 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 			static_cast<unsigned long long>( layout.stride ),
 			static_cast<unsigned long long>( layout.nameOffset ),
 			static_cast<unsigned long long>( layout.records ),
-			static_cast<unsigned long long>( entries.size() ), rewritten );
+			static_cast<unsigned long long>( totalEntries ), rewritten );
 		StartupDiagnosticLog( "archive_layout", detail );
 	}
 #endif
@@ -7857,7 +7857,7 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 					char* dot = strrchr(iniPath, '.');
 					if( dot && strcpy_s(dot, _countof(iniPath) - static_cast<size_t>(dot - iniPath), ".ini") == 0 )
 					{
-						char buffer[256] = {};
+						char buffer[1024] = {};
 						if( ::GetPrivateProfileStringA("InternalHook", "ArchiveHookPlugins", "",
 							buffer, _countof(buffer), iniPath) > 0 )
 							configured = buffer;
@@ -7911,9 +7911,11 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 		const bool isTargetImagePlugin = isImageProc && moduleExtension
 			&& _stricmp(moduleExtension, ".spi") == 0;
 		const bool isKnownArchiveModule = IsArchiveModuleName(moduleFileName);
-		const bool isArchiveProbe = procNameIsString && strcmp(lpProcName, "IsSupported") == 0
-			&& isKnownArchiveModule;
-		const bool isArchiveProc = isArchiveEntryProc || isArchiveProbe;
+		// 書庫エントリー関数（GetArchiveInfo/GetFileInfo/GetFile）は allowlist の
+		// モジュールだけラップする。未知の .spi の戻りバッファには触らない。
+		const bool isArchiveProc = isKnownArchiveModule
+			&& (isArchiveEntryProc
+				|| (procNameIsString && strcmp(lpProcName, "IsSupported") == 0));
 		const bool isArchivePlugin = isArchiveProc && moduleExtension
 			&& _stricmp(moduleExtension, ".spi") == 0;
 #if UNICODEHACK_PLUGIN_DEBUG
@@ -8262,8 +8264,9 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 					{
 						if( !plugins.empty() ) plugins += ',';
 						plugins += name;
+						if( plugins.size() >= 300 ) { plugins += ",..."; break; }
 					}
-					char listDetail[256] = {};
+					char listDetail[512] = {};
 					sprintf_s(listDetail, "count=%u list=[%s]",
 						static_cast<unsigned>(SusieAM00::ArchiveHookPlugins().size()),
 						plugins.empty() ? "none" : plugins.c_str());

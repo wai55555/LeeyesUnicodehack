@@ -42,21 +42,35 @@ try {
     }
     Get-FileHash -Algorithm SHA256 -LiteralPath $archive | Format-List Path,Hash
 
-    # ログの dll_binary sha256= と突き合わせるための記録。ZIP と一緒に保管する。
-    $dllPath = Join-Path $projectRoot 'Debug\inject_dll.dll'
-    $exePath = Join-Path $projectRoot 'Debug\LeeyesW.exe'
-    $dllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath).Hash
+    # ビルドごとにシンボルを退避する（後続ビルドで Debug が上書きされても、
+    # このZIPのログを正しいシンボルで解析できるようにする）。
+    $symbols = Join-Path $projectRoot ("Release\LeeyesStartupDiag-$Date.symbols")
+    New-Item -ItemType Directory -Path $symbols -Force | Out-Null
+    foreach ($name in @('inject_dll.dll', 'inject_dll.pdb', 'inject_dll.map', 'LeeyesW.exe', 'LeeyesW.pdb')) {
+        $source = Join-Path $projectRoot (Join-Path 'Debug' $name)
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Copy-Item -LiteralPath $source -Destination (Join-Path $symbols $name) -Force
+        }
+    }
+
+    # ログの dll_binary sha256= と突き合わせるための記録。
+    # ZIP に入れたのと同じバイト列（ステージ上のコピー）をハッシュする。
+    $stagedDll = Join-Path $stage 'inject_dll.dll'
+    $stagedExe = Join-Path $stage 'LeeyesW.exe'
+    $dllHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $stagedDll).Hash
     $buildInfo = Join-Path $projectRoot ("Release\LeeyesStartupDiag-$Date.buildinfo.txt")
     $lines = @(
         "zip_sha256=$((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash)",
         "inject_dll_sha256=$dllHash",
         "inject_dll_sha256_prefix=$($dllHash.Substring(0, 16))",
-        "leeyesw_sha256=$((Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash)",
-        "inject_dll_pdb=$(Join-Path $projectRoot 'Debug\inject_dll.pdb')",
-        "inject_dll_map=$(Join-Path $projectRoot 'Debug\inject_dll.map')"
+        "leeyesw_sha256=$((Get-FileHash -Algorithm SHA256 -LiteralPath $stagedExe).Hash)",
+        "symbols_dir=$symbols",
+        "inject_dll_pdb=$(Join-Path $symbols 'inject_dll.pdb')",
+        "inject_dll_map=$(Join-Path $symbols 'inject_dll.map')"
     )
     Set-Content -LiteralPath $buildInfo -Value $lines -Encoding UTF8
     Write-Host "buildinfo: $buildInfo"
+    Write-Host "symbols: $symbols"
 }
 finally {
     Remove-Item -LiteralPath $stage -Recurse -Force
