@@ -122,7 +122,7 @@ FileMoveBatchThreshold=32
   報告してください。ファイルができていなければ「ログなし」とお知らせください。
   - `Leeyes_startup_diagnostic.txt`
   - `inject_dll_failure_debug.txt`
-  - `_image_plugin_debug.txt`
+  - `inject_dll_image_plugin_debug.txt`
 - 診断版の `LeeyesW.exe` は、Leeyesが終了したときの終了コードを記録するため、
   Leeyesが終了するまで画面に出ずに残ります（タスクマネージャには表示されます）。
   異常ではありません。

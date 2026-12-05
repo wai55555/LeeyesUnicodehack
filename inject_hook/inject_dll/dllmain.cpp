@@ -228,8 +228,47 @@ namespace StartupInventory
 		}
 	}
 
+	// セグメント境界は CP932 の文字境界で判定する。0x5C は「ソ」「表」などの
+	// 2バイト目にも現れるため、バイト単位で区切りを探すと名前の途中で切れる。
+	size_t NextSeparator( const std::string& text, size_t start )
+	{
+		size_t index = start;
+		while( index < text.size() )
+		{
+			const unsigned char ch = static_cast<unsigned char>(text[index]);
+			if( ::IsDBCSLeadByteEx(932, ch) && index + 1 < text.size() )
+			{
+				index += 2;
+				continue;
+			}
+			if( ch == '\\' || ch == '/' ) return index;
+			++index;
+		}
+		return std::string::npos;
+	}
+
+	// CP932 の文字境界を守って最後の区切り位置を返す。
+	size_t LastSeparator( const char* text )
+	{
+		if( !text ) return std::string::npos;
+		size_t last = std::string::npos;
+		size_t index = 0;
+		while( text[index] )
+		{
+			const unsigned char ch = static_cast<unsigned char>(text[index]);
+			if( ::IsDBCSLeadByteEx(932, ch) && text[index + 1] )
+			{
+				index += 2;
+				continue;
+			}
+			if( ch == '\\' || ch == '/' ) last = index;
+			++index;
+		}
+		return last;
+	}
+
 	// 伏せる候補は、利用者名・利用者プロファイルの末尾・コンピュータ名。
-	// プロファイルの置き場所は C:\Users とは限らない（D:\Profiles など）ため、
+	// プロファイルの置き場所は C:\\Users とは限らない（D:\\Profiles など）ため、
 	// ドライブや親フォルダ名に依存しない一致も見る。
 	size_t CollectMaskNames( std::string* names, size_t capacity )
 	{
@@ -245,8 +284,8 @@ namespace StartupInventory
 		char profile[MAX_PATH] = {};
 		if( ::GetEnvironmentVariableA("USERPROFILE", profile, _countof(profile)) > 0 )
 		{
-			const char* leaf = strrchr(profile, '\\');
-			leaf = leaf ? leaf + 1 : profile;
+			const size_t separator = LastSeparator(profile);
+			const char* leaf = separator == std::string::npos ? profile : profile + separator + 1;
 			if( leaf[0] && count < capacity ) names[count++] = leaf;
 		}
 		return count;
@@ -261,7 +300,7 @@ namespace StartupInventory
 		size_t start = 0;
 		while( start <= text.size() )
 		{
-			const size_t separator = text.find_first_of("\\/", start);
+			const size_t separator = NextSeparator(text, start);
 			const size_t end = separator == std::string::npos ? text.size() : separator;
 			const std::string segment = text.substr(start, end - start);
 			const bool usersChild = _stricmp(previous.c_str(), "Users") == 0
@@ -276,6 +315,55 @@ namespace StartupInventory
 			else
 				out += segment;
 			if( separator == std::string::npos ) break;
+			out += text[separator];
+			previous = segment;
+			start = separator + 1;
+		}
+	}
+
+	// ワイド文字版。LogFailureEventW は UTF-8 に変換してから書き出すため、
+	// CP932 の候補名と比較する ANSI 版では全角の利用者名を拾えない。
+	void MaskWideSegments( const std::wstring& text, std::wstring& out )
+	{
+		std::wstring names[3];
+		size_t nameCount = 0;
+		const wchar_t* variables[] = { L"USERNAME", L"COMPUTERNAME" };
+		for( const wchar_t* variable : variables )
+		{
+			wchar_t value[256] = {};
+			if( ::GetEnvironmentVariableW(variable, value, _countof(value)) > 0
+				&& value[0] && nameCount < _countof(names) )
+				names[nameCount++] = value;
+		}
+		wchar_t profile[MAX_PATH] = {};
+		if( ::GetEnvironmentVariableW(L"USERPROFILE", profile, _countof(profile)) > 0 )
+		{
+			const wchar_t* leaf = wcsrchr(profile, L'\\');
+			leaf = leaf ? leaf + 1 : profile;
+			if( leaf[0] && nameCount < _countof(names) ) names[nameCount++] = leaf;
+		}
+
+		std::wstring previous;
+		size_t start = 0;
+		while( start <= text.size() )
+		{
+			const size_t separator = text.find_first_of(L"\\/", start);
+			const size_t end = separator == std::wstring::npos ? text.size() : separator;
+			const std::wstring segment = text.substr(start, end - start);
+			const bool usersChild = _wcsicmp(previous.c_str(), L"Users") == 0
+				|| _wcsicmp(previous.c_str(), L"Documents and Settings") == 0;
+			bool mask = usersChild
+				&& _wcsicmp(segment.c_str(), L"Public") != 0
+				&& _wcsicmp(segment.c_str(), L"Default") != 0;
+			for( size_t index = 0; !mask && index < nameCount; ++index )
+				if( _wcsicmp(segment.c_str(), names[index].c_str()) == 0 ) mask = true;
+			if( !segment.empty() && mask )
+			{
+				for( const wchar_t ch : segment ) out += ( ch < 0x80 ) ? L'X' : L'\u3042';
+			}
+			else
+				out += segment;
+			if( separator == std::wstring::npos ) break;
 			out += text[separator];
 			previous = segment;
 			start = separator + 1;
@@ -5988,19 +6076,23 @@ void LogPluginPath( const char* api, LPCSTR input, const char* alias,
 	FILE* lf = nullptr;
 	if( Utility::OpenDebugLog(&lf) )
 	{
-		char redactedInput[512] = {};
-		char redactedAlias[512] = {};
+		char redactedInput[1024] = {};
+		char redactedAlias[1024] = {};
+		char redactedModule[1024] = {};
 		const char* inputText = input ? input : "<null>";
 		const char* aliasText = alias ? alias : "";
+		const char* moduleText = module ? module : "";
 		if( StartupDiagnosticRedactPathsEnabled() )
 		{
 			StartupDiagnosticRedactPathText(input, redactedInput, _countof(redactedInput));
 			StartupDiagnosticRedactPathText(alias, redactedAlias, _countof(redactedAlias));
+			StartupDiagnosticRedactPathText(module, redactedModule, _countof(redactedModule));
 			inputText = redactedInput;
 			aliasText = redactedAlias;
+			moduleText = redactedModule;
 		}
 		fprintf(lf, "plugin %s module=[%s] input=[%s] alias=[%s] first=%d second=%d\n",
-			api, module ? module : "", inputText, aliasText,
+			api, moduleText, inputText, aliasText,
 			firstResult, secondResult);
 		fclose(lf);
 	}
@@ -6067,9 +6159,17 @@ void LogFailureEventText( const char* api, const char* module, const char* input
 			strcpy_s(inputText, "<invalid>");
 		}
 	}
+	char moduleText[1024] = {};
+	if( module )
+	{
+		if( StartupDiagnosticRedactPathsEnabled() )
+			StartupDiagnosticRedactPathText(module, moduleText, _countof(moduleText));
+		else
+			strncpy_s(moduleText, _countof(moduleText), module, _countof(moduleText) - 1);
+	}
 	fprintf(log, "failure t_ms=%llu tid=%lu api=%s module=[%s] first=%d final=%d last_error=%lu input=[%s]\n",
 		(unsigned long long)::GetTickCount64(), (unsigned long)::GetCurrentThreadId(),
-		api ? api : "?", module ? module : "", firstResult, finalResult,
+		api ? api : "?", moduleText, firstResult, finalResult,
 		(unsigned long)lastError, input ? inputText : "<null>");
 	LogFailureResourceState(log);
 	// Phase 0 diagnostics (no-op unless AllocProbe=1, and Debug only).  Bounded:
@@ -6100,13 +6200,20 @@ void LogFailureEventW( const char* api, const char* module, LPCWSTR input,
 {
 	DWORD lastError = ::GetLastError();
 	std::string utf8;
-	if( input )
+	std::wstring masked;
+	const wchar_t* source = input;
+	if( input && StartupInventory::RedactPaths() )
 	{
-		int length = ::WideCharToMultiByte(CP_UTF8, 0, input, -1, nullptr, 0, nullptr, nullptr);
+		StartupInventory::MaskWideSegments(std::wstring(input), masked);
+		source = masked.c_str();
+	}
+	if( source && source[0] )
+	{
+		int length = ::WideCharToMultiByte(CP_UTF8, 0, source, -1, nullptr, 0, nullptr, nullptr);
 		if( length > 1 )
 		{
 			utf8.resize(static_cast<size_t>(length));
-			::WideCharToMultiByte(CP_UTF8, 0, input, -1, &utf8[0], length, nullptr, nullptr);
+			::WideCharToMultiByte(CP_UTF8, 0, source, -1, &utf8[0], length, nullptr, nullptr);
 			utf8.resize(static_cast<size_t>(length - 1));
 		}
 	}
@@ -6257,16 +6364,21 @@ void WriteImagePluginDiagnostics()
 		for( const auto& pair : gImagePluginPathStats )
 		{
 			const auto& item = pair.second;
-			char redactedPath[512] = {};
+			char redactedPath[1024] = {};
+			char redactedModule[1024] = {};
 			const char* pathText = item.path.c_str();
+			const char* moduleText = item.module.c_str();
 			if( redactPaths )
 			{
 				StartupDiagnosticRedactPathText(item.path.c_str(), redactedPath,
 					_countof(redactedPath));
+				StartupDiagnosticRedactPathText(item.module.c_str(), redactedModule,
+					_countof(redactedModule));
 				pathText = redactedPath;
+				moduleText = redactedModule;
 			}
 			fprintf(log, "path module=[%s] api=[%s] hash=%08lX calls=%llu success=%llu failure=%llu last=%d flag=0x%X input=[%s]\n",
-				item.module.c_str(), item.api.c_str(),
+				moduleText, item.api.c_str(),
 				redactPaths ? 0ul : ImagePluginPathHash(item.path),
 				item.calls, item.success, item.failure, item.lastResult, item.lastFlag,
 				pathText);

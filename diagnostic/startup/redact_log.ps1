@@ -30,6 +30,10 @@ $targets = Get-ChildItem -LiteralPath $Path -File |
     Where-Object { $_.Name -in @(
         'Leeyes_startup_diagnostic.txt',
         'inject_dll_failure_debug.txt',
+        'inject_dll_image_plugin_debug.txt',
+        'inject_dll_file_move_batch.txt',
+        'inject_dll_tree_batch_log.txt',
+        # 以前のビルドが使っていた名前
         '_image_plugin_debug.txt',
         '_file_move_batch.txt',
         '_tree_batch_log.txt') }
@@ -41,9 +45,11 @@ if (-not $targets) {
 # （全角のユーザー名・長いパス）があるため、フォルダ構成とファイル名は残す。
 # ASCII は X、全角は同じ幅の「あ」に置き換え、長さを保つ。
 function Mask-Segment([string]$segment) {
+    # CP932 のバイト長を保つ: 1バイト文字は X、2バイト文字は「あ」
+    $encoding = [System.Text.Encoding]::GetEncoding(932)
     $masked = ''
     foreach ($ch in $segment.ToCharArray()) {
-        if ([int]$ch -lt 128) { $masked += 'X' } else { $masked += [char]0x3042 }
+        if ($encoding.GetByteCount([string]$ch) -ge 2) { $masked += [char]0x3042 } else { $masked += 'X' }
     }
     return $masked
 }
@@ -84,7 +90,7 @@ function Redact-Value([string]$text) {
     return $result
 }
 
-$keyedPattern = '(?<k>\b(?:exe|dll|cwd|temp|tmp_env|input|alias|query|resolved|before|after|original|returned|title|text|path))=\[(?<v>[^\]]*)\]'
+$keyedPattern = '(?<k>\b(?:exe|dll|module|cwd|temp|tmp_env|input|alias|query|resolved|before|after|original|returned|title|text|path|path_utf8|path0|path1|path2))=\[(?<v>[^\]]*)\]'
 $drivePattern = '[A-Za-z]:\\[^\]\r\n"]*'
 $keyed = [System.Text.RegularExpressions.Regex]::new($keyedPattern)
 $drivePath = [System.Text.RegularExpressions.Regex]::new($drivePattern)
@@ -103,12 +109,36 @@ $drivePathEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
     return (Redact-Value $match.Value)
 }
 
+$maskNames = (Get-MaskNames | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) }) -join '|'
+$usersChild = [System.Text.RegularExpressions.Regex]::new('(?i)(?:Users|Documents and Settings)[\\/](?<s>[^\\/\]\r\n]+)')
+$usersChildEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($match)
+    $value = $match.Groups['s'].Value
+    if ($value -ieq 'Public' -or $value -ieq 'Default' -or $value.StartsWith('<') -or $value -match '^X+$' -or $value -match '^あ+$') { return $match.Value }
+    $script:replaced++
+    return $match.Value.Replace($value, (Mask-Segment $value))
+}
+if ($maskNames) {
+    $nameSegment = [System.Text.RegularExpressions.Regex]::new("(?i)(?<=[\\/])(?:$maskNames)(?=[\\/\]\s]|$)")
+    $nameSegmentEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        $script:replaced++
+        return (Mask-Segment $match.Value)
+    }
+} else {
+    $nameSegment = [System.Text.RegularExpressions.Regex]::new('(?!)')
+    $nameSegmentEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($match) return $match.Value }
+}
+
 $total = 0
 foreach ($file in $targets) {
     $text = [System.IO.File]::ReadAllText($file.FullName, [System.Text.Encoding]::Default)
     $replaced = 0
     $text = $keyed.Replace($text, $keyedEvaluator)
     $text = $drivePath.Replace($text, $drivePathEvaluator)
+    # キー外の値、UNC、/ 区切り、値の中の ] で抽出が途切れた場合を拾う。
+    $text = $usersChild.Replace($text, $usersChildEvaluator)
+    $text = $nameSegment.Replace($text, $nameSegmentEvaluator)
     $userProfile = [Environment]::GetEnvironmentVariable('USERPROFILE')
     if ($userProfile) {
         $text = $text.Replace($userProfile, '<user>')

@@ -25,7 +25,7 @@ Leeyes 画像ドラッグ＆ドロップ調査用
    できている次のファイルをすべてお送りください。
    - Leeyes_startup_diagnostic.txt
    - inject_dll_failure_debug.txt
-   - _image_plugin_debug.txt
+   - inject_dll_image_plugin_debug.txt
    ファイルができていなければ「ログなし」とお知らせください。
    そのときは起動方法（LeeyesW.exe か Leeyes.exe か）も教えてください。
 
