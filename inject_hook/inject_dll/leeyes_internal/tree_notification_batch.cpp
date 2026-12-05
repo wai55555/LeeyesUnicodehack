@@ -104,8 +104,12 @@ DWORD TreeBatchPathKey(const std::wstring& path)
 	return hash;
 }
 
+extern "C" int StartupDiagnosticRedactPathsEnabled();
+
 bool TreeBatchReadLogSetting()
 {
+	// 親パスのハッシュとはいえ、共有前提のログでは辞書攻撃で名前を確認できる。
+	if( StartupDiagnosticRedactPathsEnabled() ) return false;
 	if( ::GetEnvironmentVariableA("LEYEES_TREE_BATCH_LOG", nullptr, 0) ) return true;
 	if( !gInjectedModule ) return false;
 	char modulePath[MAX_PATH * 2] = {};

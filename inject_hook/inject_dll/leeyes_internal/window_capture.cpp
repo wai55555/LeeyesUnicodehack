@@ -28,8 +28,11 @@ volatile LONG gStop = 0;
 volatile LONG gInstalled = 0;
 volatile LONG gSaved = 0;
 
+extern "C" int StartupDiagnosticRedactPathsEnabled();
+
 int ReadIntervalSetting()
 {
+	if( StartupDiagnosticRedactPathsEnabled() ) return 0; // RedactPaths=1 では生のパスを残さない
 	if( !gInjectedModule ) return 0;
 	char path[MAX_PATH * 2] = {};
 	if( !::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) ) return 0;

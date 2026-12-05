@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Date = (Get-Date -Format 'yyMMdd')
 )
 
@@ -13,7 +13,9 @@ $files = @(
     @{ Source = 'Debug\inject_dll.dll'; Name = 'inject_dll.dll' },
     @{ Source = 'Release\WIC_Loader.spi'; Name = 'WIC_Loader.spi' },
     @{ Source = 'diagnostic\startup\inject_dll.ini'; Name = 'inject_dll.ini' },
-    @{ Source = 'diagnostic\startup\START_HERE.txt'; Name = 'START_HERE.txt' }
+    @{ Source = 'diagnostic\startup\START_HERE.txt'; Name = 'START_HERE.txt' },
+    @{ Source = 'diagnostic\startup\redact_log.ps1'; Name = 'redact_log.ps1' },
+    @{ Source = 'diagnostic\startup\redact_log.bat'; Name = 'redact_log.bat' }
 )
 
 New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null

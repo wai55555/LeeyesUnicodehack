@@ -54,19 +54,32 @@ int ReadInternalSetting(const char* name, int defaultValue)
 	return ::GetPrivateProfileIntA("InternalHook", name, defaultValue, modulePath);
 }
 
+// RedactPaths=1（共有前提のログ）では、生のパスを書く詳細ログを有効にしない。
+// 設定を黙って無視すると混乱するので、起動診断が理由を1行残す。
+extern "C" int StartupDiagnosticRedactPathsEnabled();
+
+bool VerboseLogAllowed()
+{
+	return StartupDiagnosticRedactPathsEnabled() == 0;
+}
+
 bool ReadTraceSetting()
 {
+	if( !VerboseLogAllowed() ) return false;
 	return ReadInternalSetting("Trace", 0) != 0;
 }
 
 bool ReadLayoutTraceSetting()
 {
+	if( !VerboseLogAllowed() ) return false;
 	return ReadInternalSetting("LayoutTrace", 0) != 0;
 }
 
 }
 
 extern "C" void StartupDiagnosticLog(const char* stage, const char* detail);
+extern "C" int StartupDiagnosticRedactPathsEnabled();
+extern "C" void StartupDiagnosticRedactPathText(const char* text, char* out, size_t capacity);
 
 extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 {
@@ -75,6 +88,9 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
+	if( !VerboseLogAllowed() )
+		StartupDiagnosticLog("diagnostic_redaction",
+			"paths_not_logged=1 disabled=[path_debug,batch_log,tree_log,trace,alloc_probe,thumbnail_probe,window_capture]");
 	#if UNICODEHACK_PLUGIN_DEBUG
 	// 一時ファイルの作成先を確認するための記録（issue #12 の切り分け）。
 	// プロセスの CWD / TEMP が書き込み可能かを、起動診断に1行残す。
@@ -83,10 +99,21 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		char tempPath[MAX_PATH] = {};
 		::GetCurrentDirectoryA( MAX_PATH, currentDirectory );
 		::GetTempPathA( MAX_PATH, tempPath );
-		char detail[3 * MAX_PATH] = {};
-		sprintf_s( detail, "cwd=[%s] temp=[%s] tmp_env=[%s]",
-			currentDirectory, tempPath,
-			::getenv( "TMP" ) ? ::getenv( "TMP" ) : "" );
+		const char* tmpEnvironment = ::getenv( "TMP" ) ? ::getenv( "TMP" ) : "";
+		char detail[4 * MAX_PATH] = {};
+		if( StartupDiagnosticRedactPathsEnabled() )
+		{
+			// 共有前提のログなので、パスそのものではなく特徴だけを残す。
+			char redactedCwd[512] = {};
+			char redactedTemp[512] = {};
+			StartupDiagnosticRedactPathText( currentDirectory, redactedCwd, _countof(redactedCwd) );
+			StartupDiagnosticRedactPathText( tempPath, redactedTemp, _countof(redactedTemp) );
+			sprintf_s( detail, "cwd=[%s] temp=[%s] tmp_set=%d",
+				redactedCwd, redactedTemp, tmpEnvironment[0] ? 1 : 0 );
+		}
+		else
+			sprintf_s( detail, "cwd=[%s] temp=[%s] tmp_env=[%s]",
+				currentDirectory, tempPath, tmpEnvironment );
 		StartupDiagnosticLog( "environment", detail );
 	}
 	#endif
@@ -170,7 +197,8 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 	if( batchEnabled )
 	{
 		DWORD threshold = static_cast<DWORD>(ReadInternalSetting("FileMoveBatchThreshold", 32));
-		bool diagnosticLog = ReadInternalSetting("FileMoveBatchLog", 0) != 0;
+		bool diagnosticLog = VerboseLogAllowed()
+			&& ReadInternalSetting("FileMoveBatchLog", 0) != 0;
 		ConfigureFileMoveBatch(threshold, diagnosticLog);
 		ConfigureListDeleteBatch(listDeleteBatchEnabled);
 		ConfigureListAddSortBatch(listAddSortBatchEnabled);
