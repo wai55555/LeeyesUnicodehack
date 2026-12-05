@@ -15,7 +15,12 @@
 $ErrorActionPreference = 'Stop'
 
 if (-not $Path) {
-    $Path = (Resolve-Path (Join-Path $PSScriptRoot '..\..\Leeyes')).Path
+    # Leeyes.exe と同じフォルダに置いて実行する使い方と、リポジトリから実行する使い方の両方に対応する。
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Leeyes_startup_diagnostic.txt')) {
+        $Path = $PSScriptRoot
+    } else {
+        $Path = (Resolve-Path (Join-Path $PSScriptRoot '..\..\Leeyes')).Path
+    }
 }
 if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
     throw "Folder not found: $Path"
