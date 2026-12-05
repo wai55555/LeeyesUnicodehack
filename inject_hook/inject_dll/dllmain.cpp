@@ -30,6 +30,10 @@
 #include <map>
 #include <memory>
 #include <winternl.h>
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#endif
 #if UNICODEHACK_PLUGIN_DEBUG
 #include <psapi.h>
 #endif
@@ -380,6 +384,56 @@ namespace StartupInventory
 		strncpy_s(out, capacity, masked.c_str(), _TRUNCATE);
 	}
 
+	// どのビルドかをログ単体で確定させるための短いハッシュ（SHA-256 の先頭8バイト）。
+	bool ComputeFileHashPrefix( const wchar_t* path, char* out, size_t capacity )
+	{
+		if( out && capacity ) out[0] = '\0';
+		if( !path || !out || capacity < 17 ) return false;
+		HANDLE file = ::CreateFileW(path, GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if( file == INVALID_HANDLE_VALUE ) return false;
+		BCRYPT_ALG_HANDLE algorithm = nullptr;
+		BCRYPT_HASH_HANDLE hash = nullptr;
+		bool finished = false;
+		DWORD hashLength = 0;
+		DWORD objectLength = 0;
+		DWORD written = 0;
+		std::vector<BYTE> object;
+		std::vector<BYTE> digest;
+		if( BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0
+			&& BCryptGetProperty(algorithm, BCRYPT_HASH_LENGTH,
+				reinterpret_cast<PUCHAR>(&hashLength), sizeof(hashLength), &written, 0) == 0
+			&& BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
+				reinterpret_cast<PUCHAR>(&objectLength), sizeof(objectLength), &written, 0) == 0 )
+		{
+			object.resize(objectLength);
+			digest.resize(hashLength);
+			if( BCryptCreateHash(algorithm, &hash, object.data(), objectLength, nullptr, 0, 0) == 0 )
+			{
+				std::vector<BYTE> buffer(64 * 1024);
+				for(;;)
+				{
+					DWORD read = 0;
+					if( !::ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) ) break;
+					if( read == 0 ) { finished = true; break; }
+					if( BCryptHashData(hash, buffer.data(), read, 0) != 0 ) break;
+				}
+				if( finished && BCryptFinishHash(hash, digest.data(), hashLength, 0) == 0 )
+				{
+					char hex[17] = {};
+					for( DWORD index = 0; index < 8 && index < hashLength; ++index )
+						sprintf_s(hex + index * 2, 3, "%02X", digest[index]);
+					strcpy_s(out, capacity, hex);
+				}
+				BCryptDestroyHash(hash);
+			}
+		}
+		if( algorithm ) BCryptCloseAlgorithmProvider(algorithm, 0);
+		::CloseHandle(file);
+		return out[0] != '\0';
+	}
+
 	// "version=a.b.c.d text=[...] bytes=N mtime=YYYY-MM-DDTHH:MM:SS"
 	void FormatFileIdentity( const wchar_t* path, char* out, size_t capacity )
 	{
@@ -478,14 +532,18 @@ namespace StartupInventory
 		char detail[1024] = {};
 		char pathAnsi[MAX_PATH * 2] = {};
 		AnsiFromWide(path, pathAnsi, _countof(pathAnsi));
+		char digest[17] = {};
+		ComputeFileHashPrefix(path, digest, _countof(digest));
 		if( RedactPaths() )
 		{
 			char masked[MAX_PATH * 2] = {};
 			RedactPathText(pathAnsi, masked, _countof(masked));
-			sprintf_s(detail, "dll=[%s] %s", masked, identity);
+			sprintf_s(detail, "dll=[%s] %s sha256=%s", masked, identity,
+				digest[0] ? digest : "?");
 		}
 		else
-			sprintf_s(detail, "dll=[%s] %s", pathAnsi, identity);
+			sprintf_s(detail, "dll=[%s] %s sha256=%s", pathAnsi, identity,
+				digest[0] ? digest : "?");
 		StartupDiagnosticLog("dll_binary", detail);
 	}
 
