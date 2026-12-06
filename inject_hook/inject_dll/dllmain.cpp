@@ -60,11 +60,15 @@ HMODULE gInjectedModule = nullptr;
 // 安全用（p9np 対策）と観測用（例外・終了・ドラッグ記録）だけは残す。
 static bool gDisableAllHooks = false;
 
-static bool ReadDisableAllHooksSetting( HMODULE module )
+// [Option] DisableAllHooks の読み取りはこの1箇所だけ。DllMain と内部フック初期化の
+// 両方がここを使う。
+bool ReadDisableAllHooksSetting( HMODULE module )
 {
 	if( !module ) return false;
-	wchar_t path[MAX_PATH] = {};
-	if( ::GetModuleFileNameW(module, path, _countof(path)) == 0 ) return false;
+	wchar_t path[MAX_PATH * 2] = {};
+	const DWORD length = ::GetModuleFileNameW(module, path, _countof(path));
+	// 切り捨てが起きた場合、終端があるとは限らないので読まない。
+	if( length == 0 || length >= _countof(path) ) return false;
 	wchar_t* dot = wcsrchr(path, L'.');
 	if( !dot ) return false;
 	const size_t remaining = _countof(path) - static_cast<size_t>(dot - path);
@@ -5597,7 +5601,9 @@ BOOL CALLBACK FindStatusBar( HWND child, LPARAM parameter )
 // 「どの項目を掴んだか」（ステータスバー）を残す。利用者に聞かずに済ませるため。
 void LogDragContext()
 {
-	if( !Enabled() || gDisableAllHooks ) return;
+	// ここはタイトルとステータスバーを読むだけで、振る舞いを変えない。
+	// DisableAllHooks=1 でもドラッグの手掛かりは残す。
+	if( !Enabled() ) return;
 	HWND foreground = ::GetForegroundWindow();
 	if( !foreground ) return;
 	DWORD pid = 0;

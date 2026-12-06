@@ -14,6 +14,8 @@
 #include <stdlib.h>
 
 extern HMODULE gInjectedModule;
+// [Option] DisableAllHooks の読み取りは dllmain.cpp の1箇所に集約している。
+extern bool ReadDisableAllHooksSetting( HMODULE module );
 
 namespace LeeyesInternal
 {
@@ -63,20 +65,6 @@ bool VerboseLogAllowed()
 	return StartupDiagnosticRedactPathsEnabled() == 0;
 }
 
-bool ReadDisableAllHooksSetting()
-{
-	if( !gInjectedModule ) return false;
-	// ANSI 変換を挟むと、CP932 で表せないパスで INI を読めない。
-	wchar_t modulePath[MAX_PATH * 2] = {};
-	if( !::GetModuleFileNameW(gInjectedModule, modulePath, _countof(modulePath)) ) return false;
-	wchar_t* dot = wcsrchr(modulePath, L'.');
-	if( !dot ) return false;
-	const size_t remaining = _countof(modulePath) - static_cast<size_t>(dot - modulePath);
-	if( remaining < 5 ) return false;
-	wcscpy_s(dot, remaining, L".ini");
-	return ::GetPrivateProfileIntW(L"Option", L"DisableAllHooks", 0, modulePath) != 0;
-}
-
 bool ReadTraceSetting()
 {
 	if( !VerboseLogAllowed() ) return false;
@@ -102,7 +90,7 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
-	if( ReadDisableAllHooksSetting() )
+	if( ReadDisableAllHooksSetting( gInjectedModule ) )
 	{
 		// 振る舞いを変える内部フック（一覧・ツリー）も A/B では入れない。
 		StartupDiagnosticLog("internal_init_complete", "disabled=hooks_off");
