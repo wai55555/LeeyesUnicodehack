@@ -649,7 +649,7 @@ namespace StartupInventory
 		if( !::GetModuleFileNameA(module, modulePath, _countof(modulePath)) ) return;
 		const char* leaf = strrchr(modulePath, '\\');
 		leaf = leaf ? leaf + 1 : modulePath;
-		sprintf_s(out, capacity, "%s+0x%lX", leaf,
+		sprintf_s(out, capacity, "%.80s+0x%lX", leaf,
 			static_cast<unsigned long>(address - reinterpret_cast<ULONG_PTR>(module)));
 	}
 }
@@ -2711,7 +2711,8 @@ void FixupFindData( const std::wstring& parentDirWide, const std::string& parent
 		Utility::RememberLossyDisplayName(alias, exactWide, true);
 		auto slashPos = alias.find_last_of( '\\' );
 		auto leafOnly = slashPos == std::string::npos ? alias : alias.substr( slashPos + 1 );
-		::strncpy_s(lpFindFileData->cFileName, leafOnly.c_str(), leafOnly.size());
+		::strncpy_s(lpFindFileData->cFileName, _countof(lpFindFileData->cFileName),
+			leafOnly.c_str(), _TRUNCATE);
 	}
 }
 
@@ -5111,6 +5112,20 @@ namespace Shell32
 	}
 #endif
 
+// 収まらない場合は何も書かない。strcpy_s の失敗は CRT の無効パラメータ
+// （Watson = 0xC0000409）になり、例外もログも残らないため使わない。
+void CopyToBufferIfFits( LPSTR dest, long length, const char* source )
+{
+	if( !dest || length <= 0 ) return;
+	dest[0] = '\0';
+	if( !source ) return;
+	const size_t capacity = static_cast<size_t>(length);
+	const size_t size = strnlen_s( source, capacity );
+	if( size >= capacity ) return; // 収まらない → 呼び出し側は元の STRRET を使う
+	memcpy( dest, source, size );
+	dest[size] = '\0';
+}
+
 void WriteToBufer(LPCITEMIDLIST pIDlist,const LPSTRRET pStrret, LPSTR Buf, long Length)
 {
 	switch( pStrret->uType )
@@ -5126,10 +5141,11 @@ void WriteToBufer(LPCITEMIDLIST pIDlist,const LPSTRRET pStrret, LPSTR Buf, long 
 		}
 		break;
 	case STRRET_OFFSET:
-		strcpy_s(Buf, Length, ( ( reinterpret_cast<LPCSTR>(pIDlist) ) + pStrret->uOffset ) );
+		CopyToBufferIfFits( Buf, Length,
+			reinterpret_cast<LPCSTR>(pIDlist) + pStrret->uOffset );
 		break;
 	case STRRET_CSTR:
-		strcpy_s(Buf, Length, pStrret->cStr );
+		CopyToBufferIfFits( Buf, Length, pStrret->cStr );
 		break;
 	}
 }
@@ -6935,7 +6951,15 @@ int __stdcall ArchiveFileInfoDispatchImpl(ArchivePluginCallContext* context, LPS
 	}
 #if UNICODEHACK_PLUGIN_DEBUG
 	char nameInfo[MAX_PATH * 2] = {};
-	sprintf_s(nameInfo, "filename=%s", Filename ? Filename : "<null>");
+	// Filename は呼び出し側のバッファ。NUL 終端が無い場合に %s で走査しないよう長さを切る。
+	if( Filename )
+	{
+		const size_t nameLength = strnlen_s(Filename, MAX_PATH);
+		sprintf_s(nameInfo, "filename_len=%u filename=[%.*s]",
+			static_cast<unsigned>(nameLength), static_cast<int>(nameLength), Filename);
+	}
+	else
+		strcpy_s(nameInfo, "filename=<null>");
 	LogPluginPath( "GetFileInfo", Buf, retryPath.empty() ? nameInfo : retryPath.c_str(), originalResult, ret, context->moduleName );
 	if( ret != SPI_ALL_RIGHT )
 		LogFailureEvent( "GetFileInfo", context->moduleName, Buf, originalResult, ret );
@@ -8004,6 +8028,35 @@ void __cdecl OnAbort(int)
 	LogAbort("SIGABRT");
 }
 
+// CRT の無効パラメータ。式・関数・行を残してから Watson と同じ終了コードで落とす。
+void __cdecl OnInvalidParameter(const wchar_t* expression, const wchar_t* function,
+	const wchar_t* file, unsigned int line, uintptr_t)
+{
+	char expr[160] = {};
+	char func[64] = {};
+	char fileName[120] = {};
+	char detail[512] = {};
+	const auto copy = [](char* dest, size_t capacity, const wchar_t* source)
+	{
+		if( !dest || capacity == 0 ) return;
+		dest[0] = '\0';
+		if( !source ) return;
+		const int length = static_cast<int>(wcslen(source));
+		if( length <= 0 ) return;
+		const int written = ::WideCharToMultiByte(CP_ACP, 0, source, length,
+			dest, static_cast<int>(capacity) - 1, nullptr, nullptr);
+		if( written > 0 ) dest[written] = '\0';
+	};
+	copy(expr, _countof(expr), expression);
+	copy(func, _countof(func), function);
+	copy(fileName, _countof(fileName), file);
+	sprintf_s(detail, "function=[%s] file=[%s] line=%u expression=[%s]",
+		func, fileName, line, expr);
+	StartupDiagnosticLogCritical("invalid_parameter", detail);
+	::TerminateProcess(::GetCurrentProcess(), 0xC0000409u);
+	::Sleep(INFINITE);
+}
+
 bool IsActionableExceptionCode( DWORD code )
 {
 	switch( code )
@@ -8203,6 +8256,9 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		AddVectoredExceptionHandler(1, Diagnostics::VectoredHandler);
 		std::set_terminate(Diagnostics::OnTerminate);
 		signal(SIGABRT, Diagnostics::OnAbort);
+		// sprintf_s などの「無効なパラメータ」は既定で Watson（0xC0000409）で落ちる。
+		// 例外も VEH も残らないため、記録してから同じ終了コードで落とす。
+		_set_invalid_parameter_handler(&Diagnostics::OnInvalidParameter);
 	#endif
 		setlocale(LC_ALL, "Japanese_Japan.932");
 		::CoInitialize(0);
