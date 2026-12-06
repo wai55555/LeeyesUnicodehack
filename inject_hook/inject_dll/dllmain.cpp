@@ -5628,10 +5628,45 @@ void LogDragContext()
 typedef HRESULT (STDMETHODCALLTYPE *DoDragDropFPtr)( IDataObject*, IDropSource*, DWORD, LPDWORD );
 DoDragDropFPtr originalDoDragDrop = nullptr;
 
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+// ドラッグ中だけ、書庫プラグインAPIの出入りを1行ずつ残す。パスや引数の文字列は出さない。
+// 落ちたときに「どのAPIが実行中だったか」がログの最後の行で分かる。
+volatile LONG gDragInProgress = 0;
+volatile LONG gArchiveCallLines = 0;
+
+void LogArchiveCall( const char* api, const char* event, const char* module,
+	long length, unsigned int flag, int result, const char* name = nullptr )
+{
+	if( ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) == 0 ) return;
+	if( ::InterlockedCompareExchange(&gDragInProgress, 0, 0) == 0 ) return;
+	if( ::InterlockedIncrement(&gArchiveCallLines) > 400 ) return;
+	char label[64] = {};
+	const char* leaf = module ? strrchr(module, '\\') : nullptr;
+	strncpy_s(label, _countof(label), leaf ? leaf + 1 : (module ? module : "?"), _TRUNCATE);
+	char detail[320] = {};
+	if( name )
+	{
+		// 書庫内エントリ名は、長さと先頭だけ残す（Unicode名の切り分けに必要）。
+		const size_t nameLength = strnlen_s(name, 512);
+		sprintf_s(detail, "api=%s event=%s module=[%s] len=%ld flag=0x%X result=%d"
+			" entry_len=%u entry=[%.80s]",
+			api ? api : "?", event ? event : "?", label, length, flag, result,
+			static_cast<unsigned>(nameLength), name);
+	}
+	else
+		sprintf_s(detail, "api=%s event=%s module=[%s] len=%ld flag=0x%X result=%d",
+			api ? api : "?", event ? event : "?", label, length, flag, result);
+	StartupDiagnosticLogCritical("archive_call", detail);
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE DoDragDropHook( IDataObject* dataObject, IDropSource* dropSource,
 	DWORD okEffects, LPDWORD effects )
 {
 	const bool enabled = DragDiagnostic::Enabled();
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	::InterlockedExchange(&gDragInProgress, 1);
+#endif
 	if( enabled )
 	{
 		char detail[128] = {};
@@ -5643,6 +5678,9 @@ HRESULT STDMETHODCALLTYPE DoDragDropHook( IDataObject* dataObject, IDropSource* 
 	const HRESULT result = originalDoDragDrop
 		? originalDoDragDrop(dataObject, dropSource, okEffects, effects)
 		: E_FAIL;
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	::InterlockedExchange(&gDragInProgress, 0);
+#endif
 	if( enabled )
 	{
 		char detail[256] = {};
@@ -6940,7 +6978,13 @@ int __stdcall ArchiveFileInfoDispatchImpl(ArchivePluginCallContext* context, LPS
 	long Len, LPSTR Filename, unsigned int Flag, LPVOID Inf)
 {
 	auto original = reinterpret_cast<GetFileInfoAM00FPtr>(context->original);
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFileInfo", "enter", context->moduleName, Len, Flag, -1, Filename);
+#endif
 	auto ret = original( Buf, Len, Filename, Flag, Inf );
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFileInfo", "leave", context->moduleName, Len, Flag, ret, Filename);
+#endif
 	auto originalResult = ret;
 	std::string retryPath;
 	if( !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf) && ret != SPI_ALL_RIGHT )
@@ -6971,7 +7015,13 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 	long Len, unsigned int Flag, HLOCAL *Inf)
 {
 	auto original = reinterpret_cast<GetArchiveInfoAM00FPtr>(context->original);
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetArchiveInfo", "enter", context->moduleName, Len, Flag, -1);
+#endif
 	int originalResult = original( Buf, Len, Flag, Inf );
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, originalResult);
+#endif
 	int ret = originalResult;
 	std::string retryPath;
 	bool needsAlias = !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf);
@@ -6995,6 +7045,9 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 	long Len, LPSTR Dst, unsigned int Flag, SPI_PROGRESS PrgressCallback, long Data)
 {
 	auto original = reinterpret_cast<GetFileAM00FPtr>(context->original);
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFile", "enter", context->moduleName, Len, Flag, -1);
+#endif
 #if UNICODEHACK_PLUGIN_DEBUG
 	char callInfo[160] = {};
 	sprintf_s(callInfo, "dst=%p len=%ld flag=%u data=%ld", Dst, Len, Flag, Data);
@@ -7064,6 +7117,9 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 		if( dataHandle ) ::LocalUnlock(dataHandle);
 		if( dataHandle ) ::GlobalUnlock(dataHandle);
 	}
+#endif
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
 #endif
 	return ret;
 }
