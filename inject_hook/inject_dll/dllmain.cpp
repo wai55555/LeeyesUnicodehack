@@ -5647,11 +5647,19 @@ void LogArchiveCall( const char* api, const char* event, const char* module,
 	if( name )
 	{
 		// 書庫内エントリ名は、長さと先頭だけ残す（Unicode名の切り分けに必要）。
+		// RedactPaths=1 のときは、名前に含まれる利用者名の部分を伏せる。
 		const size_t nameLength = strnlen_s(name, 512);
+		char masked[512] = {};
+		const char* shown = name;
+		if( StartupDiagnosticRedactPathsEnabled() != 0 )
+		{
+			StartupInventory::RedactPathText(name, masked, _countof(masked));
+			if( masked[0] ) shown = masked;
+		}
 		sprintf_s(detail, "api=%s event=%s module=[%s] len=%ld flag=0x%X result=%d"
 			" entry_len=%u entry=[%.80s]",
 			api ? api : "?", event ? event : "?", label, length, flag, result,
-			static_cast<unsigned>(nameLength), name);
+			static_cast<unsigned>(nameLength), shown);
 	}
 	else
 		sprintf_s(detail, "api=%s event=%s module=[%s] len=%ld flag=0x%X result=%d",
@@ -6994,7 +7002,15 @@ int __stdcall ArchiveFileInfoDispatchImpl(ArchivePluginCallContext* context, LPS
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFileInfo", "enter", context->moduleName, Len, Flag, -1, Filename);
+		#endif
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Filename, Flag, Inf );
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFileInfo", "leave", context->moduleName, Len, Flag, ret, Filename);
+		#endif
+		}
 	}
 #if UNICODEHACK_PLUGIN_DEBUG
 	char nameInfo[MAX_PATH * 2] = {};
@@ -7032,7 +7048,15 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetArchiveInfo", "enter", context->moduleName, Len, Flag, -1);
+		#endif
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, ret);
+		#endif
+		}
 	}
 	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
 		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
@@ -7095,12 +7119,28 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 	{
 		retryPath = GetArchiveRetryPath( Src );
 		if( !retryPath.empty() )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFile", "enter", context->moduleName, Len, Flag, -1);
+		#endif
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Dst, Flag, PrgressCallback, Data );
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
+		#endif
+		}
 	}
 	if( !needsAlias || ret != SPI_ALL_RIGHT )
 	{
+		// 別名経路では、この呼び出しも元のパスでの再試行になるため対で残す。
+		const bool extraCall = needsAlias;
+	#if UNICODEHACK_STARTUP_DIAGNOSTICS
+		if( extraCall ) LogArchiveCall("GetFile", "enter", context->moduleName, Len, Flag, -1);
+	#endif
 		originalResult = original( Src, Len, Dst, Flag, PrgressCallback, Data );
 		ret = originalResult;
+	#if UNICODEHACK_STARTUP_DIAGNOSTICS
+		if( extraCall ) LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
+	#endif
 	}
 #if UNICODEHACK_PLUGIN_DEBUG
 	LogPluginPath( "GetFile", Src, Dst ? Dst : retryPath.c_str(), originalResult, ret, context->moduleName );
@@ -8091,6 +8131,40 @@ void __cdecl OnAbort(int)
 	LogAbort("SIGABRT");
 }
 
+// 配布ビルドの CRT は、無効パラメータの式・関数・ファイル名を渡さない（すべて NULL、
+// 行番号 0）。発生位置が分からなくなるため、呼び出しスタックをモジュール名と
+// モジュール先頭からのオフセットで残す。ビルド時のマップファイルと突き合わせて読む。
+void AppendInvalidParameterStack( FILE* log )
+{
+	if( !log ) return;
+	void* frames[16] = {};
+	const USHORT count = ::CaptureStackBackTrace( 1, _countof(frames), frames, nullptr );
+	for( USHORT index = 0; index < count; ++index )
+	{
+		HMODULE module = nullptr;
+		char moduleName[64] = "?";
+		unsigned long long offset = 0;
+		if( ::GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+				| GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(frames[index]), &module ) && module )
+		{
+			wchar_t modulePath[MAX_PATH] = {};
+			if( ::GetModuleFileNameW( module, modulePath, _countof(modulePath) ) )
+			{
+				const wchar_t* leaf = wcsrchr( modulePath, L'\\' );
+				char ansi[64] = {};
+				::WideCharToMultiByte( CP_ACP, 0, leaf ? leaf + 1 : modulePath, -1,
+					ansi, _countof(ansi), nullptr, nullptr );
+				strncpy_s( moduleName, ansi, _TRUNCATE );
+			}
+			offset = static_cast<unsigned long long>(
+				reinterpret_cast<uintptr_t>(frames[index]) - reinterpret_cast<uintptr_t>(module) );
+		}
+		fprintf( log, "  frame=%u module=[%s] offset=0x%llX address=%p\n",
+			static_cast<unsigned>(index), moduleName, offset, frames[index] );
+	}
+}
+
 // 無効パラメータの記録は Release でも残す。診断ログ（StartupDiagnosticLogCritical）は
 // 診断ビルドでしか動かないため、こちらは独立した1行をファイルへ追記する。
 void AppendInvalidParameterRecord( const char* function, const char* file,
@@ -8106,6 +8180,7 @@ void AppendInvalidParameterRecord( const char* function, const char* file,
 	fprintf( log, "%lu invalid_parameter function=[%s] file=[%s] line=%u expression=[%s]\n",
 		static_cast<unsigned long>( ::GetTickCount() ),
 		function ? function : "", file ? file : "", line, expression ? expression : "" );
+	AppendInvalidParameterStack( log );
 	fclose( log );
 }
 
