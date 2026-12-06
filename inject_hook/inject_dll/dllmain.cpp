@@ -649,7 +649,7 @@ namespace StartupInventory
 		if( !::GetModuleFileNameA(module, modulePath, _countof(modulePath)) ) return;
 		const char* leaf = strrchr(modulePath, '\\');
 		leaf = leaf ? leaf + 1 : modulePath;
-		sprintf_s(out, capacity, "%s+0x%lX", leaf,
+		sprintf_s(out, capacity, "%.80s+0x%lX", leaf,
 			static_cast<unsigned long>(address - reinterpret_cast<ULONG_PTR>(module)));
 	}
 }
@@ -2711,7 +2711,8 @@ void FixupFindData( const std::wstring& parentDirWide, const std::string& parent
 		Utility::RememberLossyDisplayName(alias, exactWide, true);
 		auto slashPos = alias.find_last_of( '\\' );
 		auto leafOnly = slashPos == std::string::npos ? alias : alias.substr( slashPos + 1 );
-		::strncpy_s(lpFindFileData->cFileName, leafOnly.c_str(), leafOnly.size());
+		::strncpy_s(lpFindFileData->cFileName, _countof(lpFindFileData->cFileName),
+			leafOnly.c_str(), _TRUNCATE);
 	}
 }
 
@@ -5111,6 +5112,20 @@ namespace Shell32
 	}
 #endif
 
+// 収まらない場合は何も書かない。strcpy_s の失敗は CRT の無効パラメータ
+// （Watson = 0xC0000409）になり、例外もログも残らないため使わない。
+void CopyToBufferIfFits( LPSTR dest, long length, const char* source )
+{
+	if( !dest || length <= 0 ) return;
+	dest[0] = '\0';
+	if( !source ) return;
+	const size_t capacity = static_cast<size_t>(length);
+	const size_t size = strnlen_s( source, capacity );
+	if( size >= capacity ) return; // 収まらない → 呼び出し側は元の STRRET を使う
+	memcpy( dest, source, size );
+	dest[size] = '\0';
+}
+
 void WriteToBufer(LPCITEMIDLIST pIDlist,const LPSTRRET pStrret, LPSTR Buf, long Length)
 {
 	switch( pStrret->uType )
@@ -5126,10 +5141,11 @@ void WriteToBufer(LPCITEMIDLIST pIDlist,const LPSTRRET pStrret, LPSTR Buf, long 
 		}
 		break;
 	case STRRET_OFFSET:
-		strcpy_s(Buf, Length, ( ( reinterpret_cast<LPCSTR>(pIDlist) ) + pStrret->uOffset ) );
+		CopyToBufferIfFits( Buf, Length,
+			reinterpret_cast<LPCSTR>(pIDlist) + pStrret->uOffset );
 		break;
 	case STRRET_CSTR:
-		strcpy_s(Buf, Length, pStrret->cStr );
+		CopyToBufferIfFits( Buf, Length, pStrret->cStr );
 		break;
 	}
 }
@@ -5612,10 +5628,56 @@ void LogDragContext()
 typedef HRESULT (STDMETHODCALLTYPE *DoDragDropFPtr)( IDataObject*, IDropSource*, DWORD, LPDWORD );
 DoDragDropFPtr originalDoDragDrop = nullptr;
 
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+// ドラッグ中だけ、書庫プラグインAPIの出入りを1行ずつ残す。パスや引数の文字列は出さない。
+// 落ちたときに「どのAPIが実行中だったか」がログの最後の行で分かる。
+volatile LONG gDragInProgress = 0;
+volatile LONG gArchiveCallLines = 0;
+
+void LogArchiveCall( const char* api, const char* event, const char* module,
+	long length, unsigned int flag, int result, const char* name = nullptr )
+{
+	if( ::InterlockedCompareExchange(&gStartupDiagnosticEnabled, 0, 0) == 0 ) return;
+	if( ::InterlockedCompareExchange(&gDragInProgress, 0, 0) == 0 ) return;
+	if( ::InterlockedIncrement(&gArchiveCallLines) > 400 ) return;
+	char label[64] = {};
+	const char* leaf = module ? strrchr(module, '\\') : nullptr;
+	strncpy_s(label, _countof(label), leaf ? leaf + 1 : (module ? module : "?"), _TRUNCATE);
+	char detail[320] = {};
+	if( name )
+	{
+		// 書庫内エントリ名は、長さと先頭だけ残す（Unicode名の切り分けに必要）。
+		// RedactPaths=1 のときは、名前に含まれる利用者名の部分を伏せる。
+		const size_t nameLength = strnlen_s(name, 512);
+		char masked[512] = {};
+		const char* shown = name;
+		if( StartupDiagnosticRedactPathsEnabled() != 0 )
+		{
+			StartupInventory::RedactPathText(name, masked, _countof(masked));
+			if( masked[0] ) shown = masked;
+		}
+		sprintf_s(detail, "api=%s event=%s module=[%s] len=%ld flag=0x%X result=%d"
+			" entry_len=%u entry=[%.80s]",
+			api ? api : "?", event ? event : "?", label, length, flag, result,
+			static_cast<unsigned>(nameLength), shown);
+	}
+	else
+		sprintf_s(detail, "api=%s event=%s module=[%s] len=%ld flag=0x%X result=%d",
+			api ? api : "?", event ? event : "?", label, length, flag, result);
+	StartupDiagnosticLogCritical("archive_call", detail);
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE DoDragDropHook( IDataObject* dataObject, IDropSource* dropSource,
 	DWORD okEffects, LPDWORD effects )
 {
 	const bool enabled = DragDiagnostic::Enabled();
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	// 上限はドラッグ1回あたり。前回のドラッグの行数が残っていると、数回で
+	// 400行を使い切って以降のドラッグで何も残らなくなる。
+	::InterlockedExchange(&gArchiveCallLines, 0);
+	::InterlockedExchange(&gDragInProgress, 1);
+#endif
 	if( enabled )
 	{
 		char detail[128] = {};
@@ -5627,6 +5689,9 @@ HRESULT STDMETHODCALLTYPE DoDragDropHook( IDataObject* dataObject, IDropSource* 
 	const HRESULT result = originalDoDragDrop
 		? originalDoDragDrop(dataObject, dropSource, okEffects, effects)
 		: E_FAIL;
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	::InterlockedExchange(&gDragInProgress, 0);
+#endif
 	if( enabled )
 	{
 		char detail[256] = {};
@@ -6924,18 +6989,40 @@ int __stdcall ArchiveFileInfoDispatchImpl(ArchivePluginCallContext* context, LPS
 	long Len, LPSTR Filename, unsigned int Flag, LPVOID Inf)
 {
 	auto original = reinterpret_cast<GetFileInfoAM00FPtr>(context->original);
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFileInfo", "enter", context->moduleName, Len, Flag, -1, Filename);
+#endif
 	auto ret = original( Buf, Len, Filename, Flag, Inf );
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFileInfo", "leave", context->moduleName, Len, Flag, ret, Filename);
+#endif
 	auto originalResult = ret;
 	std::string retryPath;
 	if( !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf) && ret != SPI_ALL_RIGHT )
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFileInfo", "enter", context->moduleName, Len, Flag, -1, Filename);
+		#endif
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Filename, Flag, Inf );
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFileInfo", "leave", context->moduleName, Len, Flag, ret, Filename);
+		#endif
+		}
 	}
 #if UNICODEHACK_PLUGIN_DEBUG
 	char nameInfo[MAX_PATH * 2] = {};
-	sprintf_s(nameInfo, "filename=%s", Filename ? Filename : "<null>");
+	// Filename は呼び出し側のバッファ。NUL 終端が無い場合に %s で走査しないよう長さを切る。
+	if( Filename )
+	{
+		const size_t nameLength = strnlen_s(Filename, MAX_PATH);
+		sprintf_s(nameInfo, "filename_len=%u filename=[%.*s]",
+			static_cast<unsigned>(nameLength), static_cast<int>(nameLength), Filename);
+	}
+	else
+		strcpy_s(nameInfo, "filename=<null>");
 	LogPluginPath( "GetFileInfo", Buf, retryPath.empty() ? nameInfo : retryPath.c_str(), originalResult, ret, context->moduleName );
 	if( ret != SPI_ALL_RIGHT )
 		LogFailureEvent( "GetFileInfo", context->moduleName, Buf, originalResult, ret );
@@ -6947,7 +7034,13 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 	long Len, unsigned int Flag, HLOCAL *Inf)
 {
 	auto original = reinterpret_cast<GetArchiveInfoAM00FPtr>(context->original);
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetArchiveInfo", "enter", context->moduleName, Len, Flag, -1);
+#endif
 	int originalResult = original( Buf, Len, Flag, Inf );
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, originalResult);
+#endif
 	int ret = originalResult;
 	std::string retryPath;
 	bool needsAlias = !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf);
@@ -6955,7 +7048,15 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetArchiveInfo", "enter", context->moduleName, Len, Flag, -1);
+		#endif
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, ret);
+		#endif
+		}
 	}
 	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
 		RewriteUtf8ArchiveEntryNames( Buf, *Inf );
@@ -6971,6 +7072,9 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 	long Len, LPSTR Dst, unsigned int Flag, SPI_PROGRESS PrgressCallback, long Data)
 {
 	auto original = reinterpret_cast<GetFileAM00FPtr>(context->original);
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFile", "enter", context->moduleName, Len, Flag, -1);
+#endif
 #if UNICODEHACK_PLUGIN_DEBUG
 	char callInfo[160] = {};
 	sprintf_s(callInfo, "dst=%p len=%ld flag=%u data=%ld", Dst, Len, Flag, Data);
@@ -7004,6 +7108,10 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 			if( extractData ) ::LocalUnlock(extracted);
 			LogPluginPath( "GetFileZipFallback", Src, extractInfo, SPI_ALL_RIGHT, SPI_ALL_RIGHT, context->moduleName );
 #endif
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			// この早期 return は関数末尾の leave を迂回するため、ここで対を残す。
+			LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, SPI_ALL_RIGHT);
+#endif
 			return SPI_ALL_RIGHT;
 		}
 	}
@@ -7011,12 +7119,28 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 	{
 		retryPath = GetArchiveRetryPath( Src );
 		if( !retryPath.empty() )
+		{
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFile", "enter", context->moduleName, Len, Flag, -1);
+		#endif
 			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Dst, Flag, PrgressCallback, Data );
+		#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
+		#endif
+		}
 	}
 	if( !needsAlias || ret != SPI_ALL_RIGHT )
 	{
+		// 別名経路では、この呼び出しも元のパスでの再試行になるため対で残す。
+		const bool extraCall = needsAlias;
+	#if UNICODEHACK_STARTUP_DIAGNOSTICS
+		if( extraCall ) LogArchiveCall("GetFile", "enter", context->moduleName, Len, Flag, -1);
+	#endif
 		originalResult = original( Src, Len, Dst, Flag, PrgressCallback, Data );
 		ret = originalResult;
+	#if UNICODEHACK_STARTUP_DIAGNOSTICS
+		if( extraCall ) LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
+	#endif
 	}
 #if UNICODEHACK_PLUGIN_DEBUG
 	LogPluginPath( "GetFile", Src, Dst ? Dst : retryPath.c_str(), originalResult, ret, context->moduleName );
@@ -7040,6 +7164,9 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 		if( dataHandle ) ::LocalUnlock(dataHandle);
 		if( dataHandle ) ::GlobalUnlock(dataHandle);
 	}
+#endif
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+	LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
 #endif
 	return ret;
 }
@@ -8004,6 +8131,89 @@ void __cdecl OnAbort(int)
 	LogAbort("SIGABRT");
 }
 
+// 配布ビルドの CRT は、無効パラメータの式・関数・ファイル名を渡さない（すべて NULL、
+// 行番号 0）。発生位置が分からなくなるため、呼び出しスタックをモジュール名と
+// モジュール先頭からのオフセットで残す。ビルド時のマップファイルと突き合わせて読む。
+void AppendInvalidParameterStack( FILE* log )
+{
+	if( !log ) return;
+	void* frames[16] = {};
+	const USHORT count = ::CaptureStackBackTrace( 1, _countof(frames), frames, nullptr );
+	for( USHORT index = 0; index < count; ++index )
+	{
+		HMODULE module = nullptr;
+		char moduleName[64] = "?";
+		unsigned long long offset = 0;
+		if( ::GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+				| GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(frames[index]), &module ) && module )
+		{
+			wchar_t modulePath[MAX_PATH] = {};
+			if( ::GetModuleFileNameW( module, modulePath, _countof(modulePath) ) )
+			{
+				const wchar_t* leaf = wcsrchr( modulePath, L'\\' );
+				char ansi[64] = {};
+				::WideCharToMultiByte( CP_ACP, 0, leaf ? leaf + 1 : modulePath, -1,
+					ansi, _countof(ansi), nullptr, nullptr );
+				strncpy_s( moduleName, ansi, _TRUNCATE );
+			}
+			offset = static_cast<unsigned long long>(
+				reinterpret_cast<uintptr_t>(frames[index]) - reinterpret_cast<uintptr_t>(module) );
+		}
+		fprintf( log, "  frame=%u module=[%s] offset=0x%llX address=%p\n",
+			static_cast<unsigned>(index), moduleName, offset, frames[index] );
+	}
+}
+
+// 無効パラメータの記録は Release でも残す。診断ログ（StartupDiagnosticLogCritical）は
+// 診断ビルドでしか動かないため、こちらは独立した1行をファイルへ追記する。
+void AppendInvalidParameterRecord( const char* function, const char* file,
+	unsigned int line, const char* expression )
+{
+	char path[MAX_PATH * 2] = {};
+	if( !gInjectedModule || !::GetModuleFileNameA( gInjectedModule, path, _countof(path) ) ) return;
+	char* dot = strrchr( path, '.' );
+	if( !dot ) return;
+	if( strcpy_s( dot, _countof(path) - static_cast<size_t>(dot - path), "_invalid_parameter.txt" ) != 0 ) return;
+	FILE* log = nullptr;
+	if( fopen_s( &log, path, "a" ) != 0 || !log ) return;
+	fprintf( log, "%lu invalid_parameter function=[%s] file=[%s] line=%u expression=[%s]\n",
+		static_cast<unsigned long>( ::GetTickCount() ),
+		function ? function : "", file ? file : "", line, expression ? expression : "" );
+	AppendInvalidParameterStack( log );
+	fclose( log );
+}
+
+// CRT の無効パラメータ。式・関数・行を残してから Watson と同じ終了コードで落とす。
+void __cdecl OnInvalidParameter(const wchar_t* expression, const wchar_t* function,
+	const wchar_t* file, unsigned int line, uintptr_t)
+{
+	char expr[160] = {};
+	char func[64] = {};
+	char fileName[120] = {};
+	char detail[512] = {};
+	const auto copy = [](char* dest, size_t capacity, const wchar_t* source)
+	{
+		if( !dest || capacity == 0 ) return;
+		dest[0] = '\0';
+		if( !source ) return;
+		const int length = static_cast<int>(wcslen(source));
+		if( length <= 0 ) return;
+		const int written = ::WideCharToMultiByte(CP_ACP, 0, source, length,
+			dest, static_cast<int>(capacity) - 1, nullptr, nullptr);
+		if( written > 0 ) dest[written] = '\0';
+	};
+	copy(expr, _countof(expr), expression);
+	copy(func, _countof(func), function);
+	copy(fileName, _countof(fileName), file);
+	sprintf_s(detail, "function=[%s] file=[%s] line=%u expression=[%s]",
+		func, fileName, line, expr);
+	AppendInvalidParameterRecord(func, fileName, line, expr);
+	StartupDiagnosticLogCritical("invalid_parameter", detail);
+	::TerminateProcess(::GetCurrentProcess(), 0xC0000409u);
+	::Sleep(INFINITE);
+}
+
 bool IsActionableExceptionCode( DWORD code )
 {
 	switch( code )
@@ -8204,6 +8414,10 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		std::set_terminate(Diagnostics::OnTerminate);
 		signal(SIGABRT, Diagnostics::OnAbort);
 	#endif
+		// sprintf_s などの「無効なパラメータ」は既定で Watson（0xC0000409）で落ちる。
+		// 例外も VEH も残らないため、記録してから同じ終了コードで落とす。
+		// 配布する Release でも再発時に手掛かりが残るよう、ここは常に登録する。
+		_set_invalid_parameter_handler(&Diagnostics::OnInvalidParameter);
 		setlocale(LC_ALL, "Japanese_Japan.932");
 		::CoInitialize(0);
 
