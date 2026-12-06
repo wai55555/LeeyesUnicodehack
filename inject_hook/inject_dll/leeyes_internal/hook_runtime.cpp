@@ -14,6 +14,8 @@
 #include <stdlib.h>
 
 extern HMODULE gInjectedModule;
+// [Option] DisableAllHooks の読み取りは dllmain.cpp の1箇所に集約している。
+extern bool ReadDisableAllHooksSetting( HMODULE module );
 
 namespace LeeyesInternal
 {
@@ -88,6 +90,13 @@ extern "C" __declspec(dllexport) void WINAPI InitializeLeeyesInternalHooks()
 		return;
 	StartupDiagnosticLog("dll_attach_complete", "API hooks installed");
 	StartupDiagnosticLog("internal_init_begin", "resolver pending");
+	if( ReadDisableAllHooksSetting( gInjectedModule ) )
+	{
+		// 振る舞いを変える内部フック（一覧・ツリー）も A/B では入れない。
+		StartupDiagnosticLog("internal_init_complete", "disabled=hooks_off");
+		gInitializationState.store(2, std::memory_order_release);
+		return;
+	}
 	if( !VerboseLogAllowed() )
 		StartupDiagnosticLog("diagnostic_redaction",
 			"paths_not_logged=1 disabled=[path_debug,batch_log,tree_log,trace,alloc_probe,thumbnail_probe,window_capture]");

@@ -69,6 +69,8 @@
       <AdditionalLibraryDirectories>
       </AdditionalLibraryDirectories>
       <GenerateDebugInformation>true</GenerateDebugInformation>
+      <!-- 診断ログの inject_dll.dll+0x... をシンボルへ引くためのマップ（Debug のみ） -->
+      <GenerateMapFile>true</GenerateMapFile>
       <SubSystem>Windows</SubSystem>
       <TargetMachine>MachineX86</TargetMachine>
       <ModuleDefinitionFile>leeyes_internal\exports.def</ModuleDefinitionFile>
