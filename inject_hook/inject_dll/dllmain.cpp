@@ -5665,6 +5665,9 @@ HRESULT STDMETHODCALLTYPE DoDragDropHook( IDataObject* dataObject, IDropSource* 
 {
 	const bool enabled = DragDiagnostic::Enabled();
 #if UNICODEHACK_STARTUP_DIAGNOSTICS
+	// 上限はドラッグ1回あたり。前回のドラッグの行数が残っていると、数回で
+	// 400行を使い切って以降のドラッグで何も残らなくなる。
+	::InterlockedExchange(&gArchiveCallLines, 0);
 	::InterlockedExchange(&gDragInProgress, 1);
 #endif
 	if( enabled )
@@ -7081,6 +7084,10 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 			if( extractData ) ::LocalUnlock(extracted);
 			LogPluginPath( "GetFileZipFallback", Src, extractInfo, SPI_ALL_RIGHT, SPI_ALL_RIGHT, context->moduleName );
 #endif
+#if UNICODEHACK_STARTUP_DIAGNOSTICS
+			// この早期 return は関数末尾の leave を迂回するため、ここで対を残す。
+			LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, SPI_ALL_RIGHT);
+#endif
 			return SPI_ALL_RIGHT;
 		}
 	}
@@ -8084,6 +8091,24 @@ void __cdecl OnAbort(int)
 	LogAbort("SIGABRT");
 }
 
+// 無効パラメータの記録は Release でも残す。診断ログ（StartupDiagnosticLogCritical）は
+// 診断ビルドでしか動かないため、こちらは独立した1行をファイルへ追記する。
+void AppendInvalidParameterRecord( const char* function, const char* file,
+	unsigned int line, const char* expression )
+{
+	char path[MAX_PATH * 2] = {};
+	if( !gInjectedModule || !::GetModuleFileNameA( gInjectedModule, path, _countof(path) ) ) return;
+	char* dot = strrchr( path, '.' );
+	if( !dot ) return;
+	if( strcpy_s( dot, _countof(path) - static_cast<size_t>(dot - path), "_invalid_parameter.txt" ) != 0 ) return;
+	FILE* log = nullptr;
+	if( fopen_s( &log, path, "a" ) != 0 || !log ) return;
+	fprintf( log, "%lu invalid_parameter function=[%s] file=[%s] line=%u expression=[%s]\n",
+		static_cast<unsigned long>( ::GetTickCount() ),
+		function ? function : "", file ? file : "", line, expression ? expression : "" );
+	fclose( log );
+}
+
 // CRT の無効パラメータ。式・関数・行を残してから Watson と同じ終了コードで落とす。
 void __cdecl OnInvalidParameter(const wchar_t* expression, const wchar_t* function,
 	const wchar_t* file, unsigned int line, uintptr_t)
@@ -8108,6 +8133,7 @@ void __cdecl OnInvalidParameter(const wchar_t* expression, const wchar_t* functi
 	copy(fileName, _countof(fileName), file);
 	sprintf_s(detail, "function=[%s] file=[%s] line=%u expression=[%s]",
 		func, fileName, line, expr);
+	AppendInvalidParameterRecord(func, fileName, line, expr);
 	StartupDiagnosticLogCritical("invalid_parameter", detail);
 	::TerminateProcess(::GetCurrentProcess(), 0xC0000409u);
 	::Sleep(INFINITE);
@@ -8312,10 +8338,11 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		AddVectoredExceptionHandler(1, Diagnostics::VectoredHandler);
 		std::set_terminate(Diagnostics::OnTerminate);
 		signal(SIGABRT, Diagnostics::OnAbort);
+	#endif
 		// sprintf_s などの「無効なパラメータ」は既定で Watson（0xC0000409）で落ちる。
 		// 例外も VEH も残らないため、記録してから同じ終了コードで落とす。
+		// 配布する Release でも再発時に手掛かりが残るよう、ここは常に登録する。
 		_set_invalid_parameter_handler(&Diagnostics::OnInvalidParameter);
-	#endif
 		setlocale(LC_ALL, "Japanese_Japan.932");
 		::CoInitialize(0);
 
