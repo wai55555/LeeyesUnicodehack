@@ -6912,16 +6912,48 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 	::LocalUnlock( info );
 }
 
+// Susie の fileInfo 配列は method[0] == '\0' のレコードで終端する。
+// 先頭バイトが 0 なら項目なし。確保や lock に失敗した場合も項目なしとして扱う。
+bool HasArchiveEntries( HLOCAL info )
+{
+	if( !info ) return false;
+	if( ::LocalSize( info ) < 1 ) return false;
+	const BYTE* data = static_cast<const BYTE*>( ::LocalLock( info ) );
+	if( !data ) return false;
+	const bool hasEntries = data[0] != 0;
+	::LocalUnlock( info );
+	return hasEntries;
+}
+
 int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL *Inf)
 {
 	auto ret = originalGetArchiveInfo( Buf , Len, Flag, Inf );
 	auto originalResult = ret;
 	std::string retryPath;
-	if( !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf) && ret != SPI_ALL_RIGHT )
+	// 成功しても一覧が空のことがあるため、戻り値だけでなく中身も見る。
+	const bool emptyListing = ret == SPI_ALL_RIGHT && Inf && !HasArchiveEntries( *Inf );
+	if( Inf && !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf)
+		&& ( ret != SPI_ALL_RIGHT || emptyListing ) )
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
-			ret = originalGetArchiveInfo( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
+		{
+			HLOCAL retryInfo = nullptr;
+			const int retryResult = originalGetArchiveInfo( const_cast<LPSTR>(retryPath.c_str()),
+				Len, Flag, &retryInfo );
+			// 失敗していた場合は従来どおり再試行の結果を採る。空の一覧だった場合は、
+			// 項目が取れたときだけ差し替える。
+			const bool adopt = retryResult == SPI_ALL_RIGHT
+				&& ( HasArchiveEntries( retryInfo ) || ret != SPI_ALL_RIGHT );
+			if( adopt )
+			{
+				if( *Inf && *Inf != retryInfo ) ::LocalFree( *Inf );
+				*Inf = retryInfo;
+				ret = retryResult;
+			}
+			else if( retryInfo && retryInfo != *Inf )
+				::LocalFree( retryInfo );
+		}
 	}
 	// The name repair is a behaviour of every build, so it must not live in the
 	// diagnostic block below.
@@ -7050,18 +7082,34 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 	int ret = originalResult;
 	std::string retryPath;
 	bool needsAlias = !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf);
-	if( ret != SPI_ALL_RIGHT && needsAlias )
+	// 成功しても一覧が空のことがあるため、戻り値だけでなく中身も見る。
+	const bool emptyListing = ret == SPI_ALL_RIGHT && Inf && !HasArchiveEntries( *Inf );
+	if( Inf && needsAlias && ( ret != SPI_ALL_RIGHT || emptyListing ) )
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
 		{
+			HLOCAL retryInfo = nullptr;
 		#if UNICODEHACK_STARTUP_DIAGNOSTICS
 			LogArchiveCall("GetArchiveInfo", "enter", context->moduleName, Len, Flag, -1);
 		#endif
-			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
+			const int retryResult = original( const_cast<LPSTR>(retryPath.c_str()),
+				Len, Flag, &retryInfo );
 		#if UNICODEHACK_STARTUP_DIAGNOSTICS
-			LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, ret);
+			LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, retryResult);
 		#endif
+			// 失敗していた場合は従来どおり再試行の結果を採る。空の一覧だった場合は、
+			// 項目が取れたときだけ差し替える。
+			const bool adopt = retryResult == SPI_ALL_RIGHT
+				&& ( HasArchiveEntries( retryInfo ) || ret != SPI_ALL_RIGHT );
+			if( adopt )
+			{
+				if( *Inf && *Inf != retryInfo ) ::LocalFree( *Inf );
+				*Inf = retryInfo;
+				ret = retryResult;
+			}
+			else if( retryInfo && retryInfo != *Inf )
+				::LocalFree( retryInfo );
 		}
 	}
 	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
