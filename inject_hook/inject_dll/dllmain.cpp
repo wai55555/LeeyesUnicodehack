@@ -6983,10 +6983,12 @@ bool ConvertSusieWideArchiveInfo( HLOCAL wideHandle, HLOCAL* ansiHandle )
 	if( !wideHandle || !ansiHandle ) return false;
 	*ansiHandle = nullptr;
 	const SIZE_T bytes = ::LocalSize( wideHandle );
-	if( bytes < sizeof( SusieFileInfoWCompat ) || bytes % sizeof( SusieFileInfoWCompat ) != 0 )
+	if( bytes < sizeof( SusieFileInfoWCompat ) )
 		return false;
 	const BYTE* locked = static_cast<const BYTE*>( ::LocalLock( wideHandle ) );
 	if( !locked ) return false;
+	// LocalAlloc のブロックは要求より大きいことがあるため、サイズの倍数では判定せず、
+	// 終端レコード（method[0] == 0）までを一覧として扱う。
 	const size_t records = bytes / sizeof( SusieFileInfoWCompat );
 	const SusieFileInfoWCompat* wideInfo = reinterpret_cast<const SusieFileInfoWCompat*>( locked );
 	size_t count = 0;
@@ -7133,7 +7135,7 @@ int __stdcall ArchiveIsSupportedDispatchImpl(ArchivePluginCallContext* context, 
 	moduleLeaf = moduleLeaf ? moduleLeaf + 1 : context->moduleName;
 	// axpdf.spi は PDF 専用のプラグイン。PDF 以外を「対応」と返した場合は、他の書庫
 	// プラグインに譲る（ax7z が扱う .7z を axpdf が横取りして一覧が空になる例があった）。
-	if( ret && Filename && _stricmp(moduleLeaf, "axpdf.spi") == 0 )
+	if( ret && Filename && Dw < 0x10000 && _stricmp(moduleLeaf, "axpdf.spi") == 0 )
 	{
 		const char* dot = strrchr(Filename, '.');
 		if( !dot || _stricmp(dot + 1, "pdf") != 0 )
@@ -7359,8 +7361,10 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 		#endif
 		}
 	}
-	// GetArchiveInfoW で一覧を取った書庫は、同じ位置指定で GetFileW を先に試す。
-	if( needsAlias && _stricmp( moduleFileName, "ax7z.spi" ) == 0 )
+	// GetArchiveInfoW で一覧を取った書庫は、同じ位置指定で GetFileW を試す。
+	// ただし ANSI 経路（別名リトライを含む）が既に成功している場合は試さない。
+	// ここで失敗すると、成功した抽出結果を捨てて元パスで呼び直すことになるため。
+	if( ret != SPI_ALL_RIGHT && needsAlias && _stricmp( moduleFileName, "ax7z.spi" ) == 0 )
 	{
 		const std::wstring wideArchive = GetArchiveWidePath( Src );
 		if( !wideArchive.empty() && WasWideArchiveListUsed( wideArchive ) )
@@ -7387,7 +7391,13 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 					wideArchive.c_str(), Len, Flag, destination );
 				LogPluginPath( "GetFileW", Src, detail, SPI_ALL_RIGHT, ret, context->moduleName );
 			#endif
-				if( ret == SPI_ALL_RIGHT ) return ret;
+				if( ret == SPI_ALL_RIGHT )
+				{
+				#if UNICODEHACK_STARTUP_DIAGNOSTICS
+					LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
+				#endif
+					return ret;
+				}
 			}
 		}
 	}
