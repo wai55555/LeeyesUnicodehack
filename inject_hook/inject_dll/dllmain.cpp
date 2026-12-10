@@ -6954,31 +6954,71 @@ typedef int (__stdcall *GetFileWCompatPtr)(LPWSTR, long, LPWSTR, unsigned int, S
 std::mutex gWideArchiveListMutex;
 std::set<std::wstring> gWideArchiveLists;
 
-bool ConvertSusieWideField( const wchar_t* source, char* destination, size_t capacity )
+// 変換中に集めておき、一覧を採用したときだけ対応表へ登録する。
+struct PendingDisplayName
+{
+	std::string ansi;
+	std::wstring wide;
+	bool bestFit = false;
+};
+
+bool ConvertSusieWideField( const wchar_t* source, char* destination, size_t capacity,
+	std::vector<PendingDisplayName>& pending )
 {
 	if( !source || !destination || capacity == 0 ) return false;
 	size_t length = 0;
 	while( length < 200 && source[length] != L'\0' ) ++length;
 	const std::wstring wide( source, length );
-	BOOL usedDefault = FALSE;
-	int bytes = ::WideCharToMultiByte( 932, 0, wide.c_str(), -1, nullptr, 0, "?", &usedDefault );
-	if( bytes <= 0 || static_cast<size_t>( bytes ) > capacity ) return false;
-	std::vector<char> converted( static_cast<size_t>( bytes ), '\0' );
-	usedDefault = FALSE;
-	if( ::WideCharToMultiByte( 932, 0, wide.c_str(), -1, converted.data(), bytes, "?", &usedDefault ) != bytes )
-		return false;
-	memcpy( destination, converted.data(), static_cast<size_t>( bytes ) );
-	if( !wide.empty() )
+
+	std::string ansi;
+	bool usedDefault = false;
+	bool bestFit = false;
+	const auto convert = [&]( const std::wstring& text ) -> bool
 	{
-		const std::string ansi( converted.data(), static_cast<size_t>( bytes - 1 ) );
-		const bool bestFit = !usedDefault && Utility::IsBestFitConversion( wide, ansi );
-		// 変換で情報が落ちる名前は、描画側で元の綴りに戻せるよう記録しておく。
-		if( usedDefault || bestFit ) Utility::RememberLossyDisplayName( ansi, wide, bestFit );
+		BOOL defaultValueUsed = FALSE;
+		const int bytes = ::WideCharToMultiByte( 932, 0, text.c_str(), -1, nullptr, 0, "?", &defaultValueUsed );
+		if( bytes <= 0 || static_cast<size_t>( bytes ) > capacity ) return false;
+		std::vector<char> converted( static_cast<size_t>( bytes ), '\0' );
+		defaultValueUsed = FALSE;
+		if( ::WideCharToMultiByte( 932, 0, text.c_str(), -1, converted.data(), bytes, "?", &defaultValueUsed ) != bytes )
+			return false;
+		ansi.assign( converted.data(), static_cast<size_t>( bytes - 1 ) );
+		usedDefault = defaultValueUsed != FALSE;
+		bestFit = !usedDefault && Utility::IsBestFitConversion( text, ansi );
+		return true;
+	};
+
+	bool truncated = false;
+	if( !convert( wide ) )
+	{
+		// CP932 で 200 バイトに収まらない名前は、文字境界で切って表示用に縮める。
+		// position は変えないので、抽出の対応は崩れない。
+		std::wstring shortened = wide;
+		bool fitted = false;
+		while( !shortened.empty() && !fitted )
+		{
+			shortened.pop_back();
+			fitted = convert( shortened );
+		}
+		if( !fitted ) return false;
+		truncated = true;
+	}
+	memcpy( destination, ansi.c_str(), ansi.size() + 1 );
+	// 変換で情報が落ちる名前（既定文字・最良一致・切り詰め）は、描画側で元の綴りに
+	// 戻せるよう控えておく。対応表へは一覧を採用したときだけ登録する。
+	if( !wide.empty() && ( usedDefault || bestFit || truncated ) )
+	{
+		PendingDisplayName item;
+		item.ansi = ansi;
+		item.wide = wide;
+		item.bestFit = bestFit;
+		pending.push_back( item );
 	}
 	return true;
 }
 
-bool ConvertSusieWideArchiveInfo( HLOCAL wideHandle, HLOCAL* ansiHandle )
+bool ConvertSusieWideArchiveInfo( HLOCAL wideHandle, HLOCAL* ansiHandle,
+	std::vector<PendingDisplayName>& pending )
 {
 	if( !wideHandle || !ansiHandle ) return false;
 	*ansiHandle = nullptr;
@@ -7017,8 +7057,8 @@ bool ConvertSusieWideArchiveInfo( HLOCAL wideHandle, HLOCAL* ansiHandle )
 		to.filesize = from.filesize;
 		to.timestamp = from.timestamp;
 		to.crc = from.crc;
-		if( !ConvertSusieWideField( from.path, to.path, sizeof( to.path ) )
-			|| !ConvertSusieWideField( from.filename, to.filename, sizeof( to.filename ) ) )
+		if( !ConvertSusieWideField( from.path, to.path, sizeof( to.path ), pending )
+			|| !ConvertSusieWideField( from.filename, to.filename, sizeof( to.filename ), pending ) )
 		{
 			ok = false;
 			break;
@@ -7072,8 +7112,12 @@ int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL 
 				*Inf = retryInfo;
 				ret = retryResult;
 			}
-			else if( retryInfo && retryInfo != *Inf )
-				::LocalFree( retryInfo );
+			else
+			{
+				if( retryInfo && retryInfo != *Inf ) ::LocalFree( retryInfo );
+				// 初回が失敗していた場合は、再試行で分かったエラーを返す。
+				if( ret != SPI_ALL_RIGHT ) ret = retryResult;
+			}
 		}
 	}
 	// The name repair is a behaviour of every build, so it must not live in the
@@ -7243,8 +7287,12 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 				*Inf = retryInfo;
 				ret = retryResult;
 			}
-			else if( retryInfo && retryInfo != *Inf )
-				::LocalFree( retryInfo );
+			else
+			{
+				if( retryInfo && retryInfo != *Inf ) ::LocalFree( retryInfo );
+				// 初回が失敗していた場合は、再試行で分かったエラーを返す。
+				if( ret != SPI_ALL_RIGHT ) ret = retryResult;
+			}
 		}
 	}
 	// ax7z.spi は Unicode API も公開している。ANSI の2経路で一覧が得られなかったときだけ
@@ -7265,11 +7313,15 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 					Len, Flag, &wideInfo );
 				const SIZE_T wideBytes = wideInfo ? ::LocalSize( wideInfo ) : 0;
 				HLOCAL convertedInfo = nullptr;
+				std::vector<PendingDisplayName> pendingNames;
 				const bool converted = wideResult == SPI_ALL_RIGHT
-					&& ConvertSusieWideArchiveInfo( wideInfo, &convertedInfo )
+					&& ConvertSusieWideArchiveInfo( wideInfo, &convertedInfo, pendingNames )
 					&& HasArchiveEntries( convertedInfo );
 				if( converted )
 				{
+					// 破棄する一覧の対応を登録しないよう、採用が決まってから反映する。
+					for( const PendingDisplayName& item : pendingNames )
+						Utility::RememberLossyDisplayName( item.ansi, item.wide, item.bestFit );
 					if( *Inf && *Inf != convertedInfo ) ::LocalFree( *Inf );
 					*Inf = convertedInfo;
 					ret = SPI_ALL_RIGHT;
@@ -7364,7 +7416,7 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 	// GetArchiveInfoW で一覧を取った書庫は、同じ位置指定で GetFileW を試す。
 	// ただし ANSI 経路（別名リトライを含む）が既に成功している場合は試さない。
 	// ここで失敗すると、成功した抽出結果を捨てて元パスで呼び直すことになるため。
-	if( ret != SPI_ALL_RIGHT && needsAlias && _stricmp( moduleFileName, "ax7z.spi" ) == 0 )
+	if( ret != SPI_ALL_RIGHT && _stricmp( moduleFileName, "ax7z.spi" ) == 0 )
 	{
 		const std::wstring wideArchive = GetArchiveWidePath( Src );
 		if( !wideArchive.empty() && WasWideArchiveListUsed( wideArchive ) )
@@ -7375,14 +7427,18 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 			{
 				std::wstring wideDestination;
 				LPWSTR destination = nullptr;
+				bool tryWide = true;
 				if( Dst && (Flag & 0x100) )
 					destination = reinterpret_cast<LPWSTR>( Dst );
 				else if( Dst )
 				{
 					wideDestination = Utility::GetWidePath( Dst );
 					if( !wideDestination.empty() ) destination = const_cast<LPWSTR>( wideDestination.c_str() );
+					// 出力先をワイド化できないときは、nullptr を渡さず ANSI 経路へ回す。
+					else tryWide = false;
 				}
-				ret = getFileW( const_cast<LPWSTR>( wideArchive.c_str() ), Len,
+				if( !tryWide ) ret = SPI_OTHER_ERROR;
+				else ret = getFileW( const_cast<LPWSTR>( wideArchive.c_str() ), Len,
 					destination, Flag, PrgressCallback, Data );
 			#if UNICODEHACK_PLUGIN_DEBUG
 				char detail[MAX_PATH * 2 + 64] = {};
