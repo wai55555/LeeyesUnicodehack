@@ -7129,9 +7129,22 @@ int __stdcall ArchiveIsSupportedDispatchImpl(ArchivePluginCallContext* context, 
 {
 	auto original = reinterpret_cast<IsSupportedAM00FPtr>(context->original);
 	int ret = original(Filename, Dw);
-#if UNICODEHACK_PLUGIN_DEBUG
 	const char* moduleLeaf = strrchr(context->moduleName, '\\');
 	moduleLeaf = moduleLeaf ? moduleLeaf + 1 : context->moduleName;
+	// axpdf.spi は PDF 専用のプラグイン。PDF 以外を「対応」と返した場合は、他の書庫
+	// プラグインに譲る（ax7z が扱う .7z を axpdf が横取りして一覧が空になる例があった）。
+	if( ret && Filename && _stricmp(moduleLeaf, "axpdf.spi") == 0 )
+	{
+		const char* dot = strrchr(Filename, '.');
+		if( !dot || _stricmp(dot + 1, "pdf") != 0 )
+		{
+			ret = 0;
+		#if UNICODEHACK_PLUGIN_DEBUG
+			LogPluginPath("IsSupportedDelegated", Filename, "axpdf_not_pdf", 1, 0, context->moduleName);
+		#endif
+		}
+	}
+#if UNICODEHACK_PLUGIN_DEBUG
 	if( _stricmp(moduleLeaf, "arc.spi") == 0 )
 	{
 		char detail[96] = {};
