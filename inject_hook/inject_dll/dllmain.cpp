@@ -7265,7 +7265,8 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 				if( wideInfo ) ::LocalFree( wideInfo );
 			#if UNICODEHACK_PLUGIN_DEBUG
 				char detail[MAX_PATH * 2 + 96] = {};
-				sprintf_s( detail, "path=[%ls] wide_size=%lu entries=%d flags=%u len=%ld",
+				_snprintf_s( detail, _countof( detail ), _TRUNCATE,
+					"path=[%ls] wide_size=%lu entries=%d flags=%u len=%ld",
 					wideArchive.c_str(), static_cast<unsigned long>( wideBytes ),
 					converted ? 1 : 0, Flag, Len );
 				LogPluginPath( "GetArchiveInfoW", Buf, detail, wideResult,
@@ -7368,7 +7369,8 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 					destination, Flag, PrgressCallback, Data );
 			#if UNICODEHACK_PLUGIN_DEBUG
 				char detail[MAX_PATH * 2 + 64] = {};
-				sprintf_s( detail, "path=[%ls] len=%ld flag=%u dst=%p",
+				_snprintf_s( detail, _countof( detail ), _TRUNCATE,
+					"path=[%ls] len=%ld flag=%u dst=%p",
 					wideArchive.c_str(), Len, Flag, destination );
 				LogPluginPath( "GetFileW", Src, detail, SPI_ALL_RIGHT, ret, context->moduleName );
 			#endif
