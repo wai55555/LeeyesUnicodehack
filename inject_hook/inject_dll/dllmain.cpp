@@ -6912,16 +6912,213 @@ void RewriteUtf8ArchiveEntryNames( LPCSTR ansiPath, HLOCAL info )
 	::LocalUnlock( info );
 }
 
+// Susie の fileInfo 配列は method[0] == '\0' のレコードで終端する。
+// 先頭バイトが 0 なら項目なし。確保や lock に失敗した場合も項目なしとして扱う。
+bool HasArchiveEntries( HLOCAL info )
+{
+	if( !info ) return false;
+	if( ::LocalSize( info ) < 1 ) return false;
+	const BYTE* data = static_cast<const BYTE*>( ::LocalLock( info ) );
+	if( !data ) return false;
+	const bool hasEntries = data[0] != 0;
+	::LocalUnlock( info );
+	return hasEntries;
+}
+
+// Leeyes が書庫一覧として読む ANSI 側の 428 バイト形式と、Unicode API が返す
+// 828 バイト形式。名前は path と filename の2つで、W 側は UTF-16。
+#pragma pack(push, 1)
+struct SusieFileInfoACompat
+{
+	char method[8];
+	DWORD position, compsize, filesize, timestamp;
+	char path[200];
+	char filename[200];
+	DWORD crc;
+};
+struct SusieFileInfoWCompat
+{
+	char method[8];
+	DWORD position, compsize, filesize, timestamp;
+	wchar_t path[200];
+	wchar_t filename[200];
+	DWORD crc;
+};
+#pragma pack(pop)
+static_assert(sizeof(SusieFileInfoACompat) == 428, "Susie fileInfoA size mismatch");
+static_assert(sizeof(SusieFileInfoWCompat) == 828, "Susie fileInfoW size mismatch");
+
+typedef int (__stdcall *GetArchiveInfoWCompatPtr)(LPWSTR, long, unsigned int, HLOCAL*);
+typedef int (__stdcall *GetFileWCompatPtr)(LPWSTR, long, LPWSTR, unsigned int, SPI_PROGRESS, long);
+
+std::mutex gWideArchiveListMutex;
+std::set<std::wstring> gWideArchiveLists;
+
+// 変換中に集めておき、一覧を採用したときだけ対応表へ登録する。
+struct PendingDisplayName
+{
+	std::string ansi;
+	std::wstring wide;
+	bool bestFit = false;
+};
+
+bool ConvertSusieWideField( const wchar_t* source, char* destination, size_t capacity,
+	std::vector<PendingDisplayName>& pending )
+{
+	if( !source || !destination || capacity == 0 ) return false;
+	size_t length = 0;
+	while( length < 200 && source[length] != L'\0' ) ++length;
+	const std::wstring wide( source, length );
+
+	std::string ansi;
+	bool usedDefault = false;
+	bool bestFit = false;
+	const auto convert = [&]( const std::wstring& text ) -> bool
+	{
+		BOOL defaultValueUsed = FALSE;
+		const int bytes = ::WideCharToMultiByte( 932, 0, text.c_str(), -1, nullptr, 0, "?", &defaultValueUsed );
+		if( bytes <= 0 || static_cast<size_t>( bytes ) > capacity ) return false;
+		std::vector<char> converted( static_cast<size_t>( bytes ), '\0' );
+		defaultValueUsed = FALSE;
+		if( ::WideCharToMultiByte( 932, 0, text.c_str(), -1, converted.data(), bytes, "?", &defaultValueUsed ) != bytes )
+			return false;
+		ansi.assign( converted.data(), static_cast<size_t>( bytes - 1 ) );
+		usedDefault = defaultValueUsed != FALSE;
+		bestFit = !usedDefault && Utility::IsBestFitConversion( text, ansi );
+		return true;
+	};
+
+	bool truncated = false;
+	if( !convert( wide ) )
+	{
+		// CP932 で 200 バイトに収まらない名前は、文字境界で切って表示用に縮める。
+		// position は変えないので、抽出の対応は崩れない。
+		std::wstring shortened = wide;
+		bool fitted = false;
+		while( !shortened.empty() && !fitted )
+		{
+			shortened.pop_back();
+			fitted = convert( shortened );
+		}
+		if( !fitted ) return false;
+		truncated = true;
+	}
+	memcpy( destination, ansi.c_str(), ansi.size() + 1 );
+	// 変換で情報が落ちる名前（既定文字・最良一致・切り詰め）は、描画側で元の綴りに
+	// 戻せるよう控えておく。対応表へは一覧を採用したときだけ登録する。
+	if( !wide.empty() && ( usedDefault || bestFit || truncated ) )
+	{
+		PendingDisplayName item;
+		item.ansi = ansi;
+		item.wide = wide;
+		item.bestFit = bestFit;
+		pending.push_back( item );
+	}
+	return true;
+}
+
+bool ConvertSusieWideArchiveInfo( HLOCAL wideHandle, HLOCAL* ansiHandle,
+	std::vector<PendingDisplayName>& pending )
+{
+	if( !wideHandle || !ansiHandle ) return false;
+	*ansiHandle = nullptr;
+	const SIZE_T bytes = ::LocalSize( wideHandle );
+	if( bytes < sizeof( SusieFileInfoWCompat ) )
+		return false;
+	const BYTE* locked = static_cast<const BYTE*>( ::LocalLock( wideHandle ) );
+	if( !locked ) return false;
+	// LocalAlloc のブロックは要求より大きいことがあるため、サイズの倍数では判定せず、
+	// 終端レコード（method[0] == 0）までを一覧として扱う。
+	const size_t records = bytes / sizeof( SusieFileInfoWCompat );
+	const SusieFileInfoWCompat* wideInfo = reinterpret_cast<const SusieFileInfoWCompat*>( locked );
+	size_t count = 0;
+	while( count < records && wideInfo[count].method[0] != '\0' ) ++count;
+	if( count == records || count > ( SIZE_MAX / sizeof( SusieFileInfoACompat ) ) - 1 )
+	{
+		::LocalUnlock( wideHandle );
+		return false;
+	}
+	const SIZE_T outputBytes = ( count + 1 ) * sizeof( SusieFileInfoACompat );
+	HLOCAL output = ::LocalAlloc( LMEM_FIXED | LMEM_ZEROINIT, outputBytes );
+	if( !output )
+	{
+		::LocalUnlock( wideHandle );
+		return false;
+	}
+	SusieFileInfoACompat* ansiInfo = reinterpret_cast<SusieFileInfoACompat*>( output );
+	bool ok = true;
+	for( size_t index = 0; index < count; ++index )
+	{
+		const SusieFileInfoWCompat& from = wideInfo[index];
+		SusieFileInfoACompat& to = ansiInfo[index];
+		memcpy( to.method, from.method, sizeof( to.method ) );
+		to.position = from.position;
+		to.compsize = from.compsize;
+		to.filesize = from.filesize;
+		to.timestamp = from.timestamp;
+		to.crc = from.crc;
+		if( !ConvertSusieWideField( from.path, to.path, sizeof( to.path ), pending )
+			|| !ConvertSusieWideField( from.filename, to.filename, sizeof( to.filename ), pending ) )
+		{
+			ok = false;
+			break;
+		}
+	}
+	::LocalUnlock( wideHandle );
+	if( !ok )
+	{
+		::LocalFree( output );
+		return false;
+	}
+	*ansiHandle = output;
+	return true;
+}
+
+bool WasWideArchiveListUsed( const std::wstring& path )
+{
+	std::lock_guard<std::mutex> lock( gWideArchiveListMutex );
+	return gWideArchiveLists.find( path ) != gWideArchiveLists.end();
+}
+
+void RememberWideArchiveListUsed( const std::wstring& path )
+{
+	std::lock_guard<std::mutex> lock( gWideArchiveListMutex );
+	gWideArchiveLists.insert( path );
+}
+
 int __stdcall GetArchiveInfoHook(LPSTR Buf, long Len, unsigned int Flag, HLOCAL *Inf)
 {
 	auto ret = originalGetArchiveInfo( Buf , Len, Flag, Inf );
 	auto originalResult = ret;
 	std::string retryPath;
-	if( !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf) && ret != SPI_ALL_RIGHT )
+	// 成功しても一覧が空のことがあるため、戻り値だけでなく中身も見る。
+	const bool emptyListing = ret == SPI_ALL_RIGHT && Inf && !HasArchiveEntries( *Inf );
+	if( Inf && !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf)
+		&& ( ret != SPI_ALL_RIGHT || emptyListing ) )
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
-			ret = originalGetArchiveInfo( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
+		{
+			HLOCAL retryInfo = nullptr;
+			const int retryResult = originalGetArchiveInfo( const_cast<LPSTR>(retryPath.c_str()),
+				Len, Flag, &retryInfo );
+			// 失敗していた場合は従来どおり再試行の結果を採る。空の一覧だった場合は、
+			// 項目が取れたときだけ差し替える。
+			const bool adopt = retryResult == SPI_ALL_RIGHT
+				&& ( HasArchiveEntries( retryInfo ) || ret != SPI_ALL_RIGHT );
+			if( adopt )
+			{
+				if( *Inf && *Inf != retryInfo ) ::LocalFree( *Inf );
+				*Inf = retryInfo;
+				ret = retryResult;
+			}
+			else
+			{
+				if( retryInfo && retryInfo != *Inf ) ::LocalFree( retryInfo );
+				// 初回が失敗していた場合は、再試行で分かったエラーを返す。
+				if( ret != SPI_ALL_RIGHT ) ret = retryResult;
+			}
+		}
 	}
 	// The name repair is a behaviour of every build, so it must not live in the
 	// diagnostic block below.
@@ -6970,6 +7167,7 @@ struct ArchivePluginCallContext
 {
 	ArchivePluginFunction function;
 	FARPROC original;
+	HMODULE module;
 	char moduleName[MAX_PATH];
 };
 
@@ -6977,9 +7175,22 @@ int __stdcall ArchiveIsSupportedDispatchImpl(ArchivePluginCallContext* context, 
 {
 	auto original = reinterpret_cast<IsSupportedAM00FPtr>(context->original);
 	int ret = original(Filename, Dw);
-#if UNICODEHACK_PLUGIN_DEBUG
 	const char* moduleLeaf = strrchr(context->moduleName, '\\');
 	moduleLeaf = moduleLeaf ? moduleLeaf + 1 : context->moduleName;
+	// axpdf.spi は PDF 専用のプラグイン。PDF 以外を「対応」と返した場合は、他の書庫
+	// プラグインに譲る（ax7z が扱う .7z を axpdf が横取りして一覧が空になる例があった）。
+	if( ret && Filename && Dw < 0x10000 && _stricmp(moduleLeaf, "axpdf.spi") == 0 )
+	{
+		const char* dot = strrchr(Filename, '.');
+		if( !dot || _stricmp(dot + 1, "pdf") != 0 )
+		{
+			ret = 0;
+		#if UNICODEHACK_PLUGIN_DEBUG
+			LogPluginPath("IsSupportedDelegated", Filename, "axpdf_not_pdf", 1, 0, context->moduleName);
+		#endif
+		}
+	}
+#if UNICODEHACK_PLUGIN_DEBUG
 	if( _stricmp(moduleLeaf, "arc.spi") == 0 )
 	{
 		char detail[96] = {};
@@ -7050,18 +7261,85 @@ int __stdcall ArchiveInfoDispatchImpl(ArchivePluginCallContext* context, LPSTR B
 	int ret = originalResult;
 	std::string retryPath;
 	bool needsAlias = !(Flag & 0x07) && Buf && NeedsArchivePathAlias(Buf);
-	if( ret != SPI_ALL_RIGHT && needsAlias )
+	// 成功しても一覧が空のことがあるため、戻り値だけでなく中身も見る。
+	const bool emptyListing = ret == SPI_ALL_RIGHT && Inf && !HasArchiveEntries( *Inf );
+	if( Inf && needsAlias && ( ret != SPI_ALL_RIGHT || emptyListing ) )
 	{
 		retryPath = GetArchiveRetryPath( Buf );
 		if( !retryPath.empty() )
 		{
+			HLOCAL retryInfo = nullptr;
 		#if UNICODEHACK_STARTUP_DIAGNOSTICS
 			LogArchiveCall("GetArchiveInfo", "enter", context->moduleName, Len, Flag, -1);
 		#endif
-			ret = original( const_cast<LPSTR>(retryPath.c_str()), Len, Flag, Inf );
+			const int retryResult = original( const_cast<LPSTR>(retryPath.c_str()),
+				Len, Flag, &retryInfo );
 		#if UNICODEHACK_STARTUP_DIAGNOSTICS
-			LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, ret);
+			LogArchiveCall("GetArchiveInfo", "leave", context->moduleName, Len, Flag, retryResult);
 		#endif
+			// 失敗していた場合は従来どおり再試行の結果を採る。空の一覧だった場合は、
+			// 項目が取れたときだけ差し替える。
+			const bool adopt = retryResult == SPI_ALL_RIGHT
+				&& ( HasArchiveEntries( retryInfo ) || ret != SPI_ALL_RIGHT );
+			if( adopt )
+			{
+				if( *Inf && *Inf != retryInfo ) ::LocalFree( *Inf );
+				*Inf = retryInfo;
+				ret = retryResult;
+			}
+			else
+			{
+				if( retryInfo && retryInfo != *Inf ) ::LocalFree( retryInfo );
+				// 初回が失敗していた場合は、再試行で分かったエラーを返す。
+				if( ret != SPI_ALL_RIGHT ) ret = retryResult;
+			}
+		}
+	}
+	// ax7z.spi は Unicode API も公開している。ANSI の2経路で一覧が得られなかったときだけ
+	// GetArchiveInfoW で取り直し、Leeyes が読む fileInfo 形式へ変換して返す。
+	if( Inf && !(Flag & 0x07) && ( ret != SPI_ALL_RIGHT || !HasArchiveEntries( *Inf ) ) )
+	{
+		const char* moduleLeaf = strrchr( context->moduleName, '\\' );
+		moduleLeaf = moduleLeaf ? moduleLeaf + 1 : context->moduleName;
+		if( _stricmp( moduleLeaf, "ax7z.spi" ) == 0 )
+		{
+			auto getArchiveInfoW = reinterpret_cast<GetArchiveInfoWCompatPtr>(
+				context->module ? ::GetProcAddress( context->module, "GetArchiveInfoW" ) : nullptr );
+			const std::wstring wideArchive = getArchiveInfoW ? GetArchiveWidePath( Buf ) : std::wstring();
+			if( getArchiveInfoW && !wideArchive.empty() )
+			{
+				HLOCAL wideInfo = nullptr;
+				const int wideResult = getArchiveInfoW( const_cast<LPWSTR>( wideArchive.c_str() ),
+					Len, Flag, &wideInfo );
+				const SIZE_T wideBytes = wideInfo ? ::LocalSize( wideInfo ) : 0;
+				HLOCAL convertedInfo = nullptr;
+				std::vector<PendingDisplayName> pendingNames;
+				const bool converted = wideResult == SPI_ALL_RIGHT
+					&& ConvertSusieWideArchiveInfo( wideInfo, &convertedInfo, pendingNames )
+					&& HasArchiveEntries( convertedInfo );
+				if( converted )
+				{
+					// 破棄する一覧の対応を登録しないよう、採用が決まってから反映する。
+					for( const PendingDisplayName& item : pendingNames )
+						Utility::RememberLossyDisplayName( item.ansi, item.wide, item.bestFit );
+					if( *Inf && *Inf != convertedInfo ) ::LocalFree( *Inf );
+					*Inf = convertedInfo;
+					ret = SPI_ALL_RIGHT;
+					RememberWideArchiveListUsed( wideArchive );
+				}
+				else if( convertedInfo )
+					::LocalFree( convertedInfo );
+				if( wideInfo ) ::LocalFree( wideInfo );
+			#if UNICODEHACK_PLUGIN_DEBUG
+				char detail[MAX_PATH * 2 + 96] = {};
+				_snprintf_s( detail, _countof( detail ), _TRUNCATE,
+					"path=[%ls] wide_size=%lu entries=%d flags=%u len=%ld",
+					wideArchive.c_str(), static_cast<unsigned long>( wideBytes ),
+					converted ? 1 : 0, Flag, Len );
+				LogPluginPath( "GetArchiveInfoW", Buf, detail, wideResult,
+					converted ? SPI_ALL_RIGHT : ret, context->moduleName );
+			#endif
+			}
 		}
 	}
 	if( ret == SPI_ALL_RIGHT && Inf && *Inf )
@@ -7133,6 +7411,50 @@ int __stdcall ArchiveGetFileDispatchImpl(ArchivePluginCallContext* context, LPST
 		#if UNICODEHACK_STARTUP_DIAGNOSTICS
 			LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
 		#endif
+		}
+	}
+	// GetArchiveInfoW で一覧を取った書庫は、同じ位置指定で GetFileW を試す。
+	// ただし ANSI 経路（別名リトライを含む）が既に成功している場合は試さない。
+	// ここで失敗すると、成功した抽出結果を捨てて元パスで呼び直すことになるため。
+	if( ret != SPI_ALL_RIGHT && _stricmp( moduleFileName, "ax7z.spi" ) == 0 )
+	{
+		const std::wstring wideArchive = GetArchiveWidePath( Src );
+		if( !wideArchive.empty() && WasWideArchiveListUsed( wideArchive ) )
+		{
+			auto getFileW = reinterpret_cast<GetFileWCompatPtr>(
+				context->module ? ::GetProcAddress( context->module, "GetFileW" ) : nullptr );
+			if( getFileW )
+			{
+				std::wstring wideDestination;
+				LPWSTR destination = nullptr;
+				bool tryWide = true;
+				if( Dst && (Flag & 0x100) )
+					destination = reinterpret_cast<LPWSTR>( Dst );
+				else if( Dst )
+				{
+					wideDestination = Utility::GetWidePath( Dst );
+					if( !wideDestination.empty() ) destination = const_cast<LPWSTR>( wideDestination.c_str() );
+					// 出力先をワイド化できないときは、nullptr を渡さず ANSI 経路へ回す。
+					else tryWide = false;
+				}
+				if( !tryWide ) ret = SPI_OTHER_ERROR;
+				else ret = getFileW( const_cast<LPWSTR>( wideArchive.c_str() ), Len,
+					destination, Flag, PrgressCallback, Data );
+			#if UNICODEHACK_PLUGIN_DEBUG
+				char detail[MAX_PATH * 2 + 64] = {};
+				_snprintf_s( detail, _countof( detail ), _TRUNCATE,
+					"path=[%ls] len=%ld flag=%u dst=%p",
+					wideArchive.c_str(), Len, Flag, destination );
+				LogPluginPath( "GetFileW", Src, detail, SPI_ALL_RIGHT, ret, context->moduleName );
+			#endif
+				if( ret == SPI_ALL_RIGHT )
+				{
+				#if UNICODEHACK_STARTUP_DIAGNOSTICS
+					LogArchiveCall("GetFile", "leave", context->moduleName, Len, Flag, ret);
+				#endif
+					return ret;
+				}
+			}
 		}
 	}
 	if( !needsAlias || ret != SPI_ALL_RIGHT )
@@ -7285,8 +7607,8 @@ FARPROC WrapArchivePluginFunction(HMODULE hModule, const char* procName, FARPROC
 	auto* context = new ArchivePluginCallContext();
 	context->function = function;
 	context->original = original;
+	context->module = hModule;
 	strncpy_s(context->moduleName, sizeof(context->moduleName), moduleName ? moduleName : "", _TRUNCATE);
-	(void)hModule;
 	void* thunk = CreateArchivePluginThunk(context, dispatch);
 	return thunk ? reinterpret_cast<FARPROC>(thunk) : original;
 }
