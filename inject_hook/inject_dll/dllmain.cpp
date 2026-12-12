@@ -8297,7 +8297,8 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 }
 
 	// [InternalHook] ArchiveHookPlugins で書庫プラグインの allowlist を上書きできる。
-	// 未設定なら arc.spi / ax7z.spi / axpdf.spi / axffmpeg.spi のみ。
+	// 未設定なら arc.spi / ax7z.spi / axpdf.spi / axffmpeg.spi /
+	// axzip.spi / axrar.spi / axzipx.spi / lhasad.spi。
 	const std::vector<std::string>& ArchiveHookPlugins()
 	{
 		static const std::vector<std::string> names = []()
@@ -8321,7 +8322,9 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 			}
 			// "-" は「書庫プラグインを一切ラップしない」の意味。
 			if( configured == "-" ) return list;
-			if( configured.empty() ) configured = "arc.spi,ax7z.spi,axpdf.spi,axffmpeg.spi";
+			if( configured.empty() )
+				configured = "arc.spi,ax7z.spi,axpdf.spi,axffmpeg.spi,"
+					"axzip.spi,axrar.spi,axzipx.spi,lhasad.spi";
 			size_t start = 0;
 			while( start <= configured.size() )
 			{
