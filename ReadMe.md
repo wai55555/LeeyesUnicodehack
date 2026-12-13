@@ -41,6 +41,10 @@ Unicode名をLeeyesの表示へ戻す補正も行います。特に、`·`（U+0
   - `ax7z.spi`
   - `axpdf.spi`
   - `axffmpeg.spi`
+  - `axzip.spi`
+  - `axrar.spi`
+  - `axzipx.spi`
+  - `lhasad.spi`
 - `arc.spi` でUnicodeパス上のZIPを扱うための補完
   - ZIPの無圧縮エントリ
   - ZIPのDeflateエントリ
