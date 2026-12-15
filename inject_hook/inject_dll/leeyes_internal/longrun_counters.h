@@ -24,6 +24,8 @@ namespace LongRun
 		unsigned long long archiveWidePath = 0;
 		unsigned long long archiveRetryPath = 0;
 		unsigned long long zipIndex = 0;
+		unsigned long long wideArchiveLists = 0;
+		unsigned long long searchContextCurrent = 0;
 	};
 
 	typedef void (*CacheGatherer)( CacheCounts* counts );
@@ -36,7 +38,6 @@ namespace LongRun
 	void AddWrapArchive();
 	void AddThunkAllocFail();
 	void AddSearchContextEnter();
-	void AddSearchContextLeave();
 	void AddSearchContextDrop();
 	void AddFindFirst();
 	void AddFindNext();
@@ -52,7 +53,6 @@ namespace LongRun
 	inline void AddWrapArchive() {}
 	inline void AddThunkAllocFail() {}
 	inline void AddSearchContextEnter() {}
-	inline void AddSearchContextLeave() {}
 	inline void AddSearchContextDrop() {}
 	inline void AddFindFirst() {}
 	inline void AddFindNext() {}

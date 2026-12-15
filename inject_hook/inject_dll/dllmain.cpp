@@ -2436,6 +2436,16 @@ std::shared_ptr<SearchContextEntry> gSearchContextEntries[128] = {};
 std::atomic<HANDLE> gLastSearchHandle = INVALID_HANDLE_VALUE;
 std::shared_ptr<SearchContextEntry> gLastSearchEntry;
 
+// 現在の占有数（スナップショット用）。イベント加算だと登録と破棄の競合でずれるため、
+// スロットを走査して実測する。
+unsigned long long CountSearchContextEntries()
+{
+	unsigned long long count = 0;
+	for( auto& slot : gSearchContextEntries )
+		if( std::atomic_load( &slot ) ) ++count;
+	return count;
+}
+
 void RememberSearchContext( HANDLE handle, const SearchContext& context )
 {
 	if( handle == INVALID_HANDLE_VALUE ) return;
@@ -2493,9 +2503,8 @@ void ForgetSearchContext( HANDLE handle )
 		if( entry && entry->handle == handle )
 		{
 			std::shared_ptr<SearchContextEntry> expected = entry;
-			if( std::atomic_compare_exchange_strong(&slot, &expected,
-				std::shared_ptr<SearchContextEntry>()) )
-				LeeyesInternal::LongRun::AddSearchContextLeave();
+			std::atomic_compare_exchange_strong(&slot, &expected,
+				std::shared_ptr<SearchContextEntry>());
 		}
 	}
 	if( gLastSearchHandle.load() == handle )
@@ -8740,12 +8749,16 @@ LONG WINAPI VectoredHandler(PEXCEPTION_POINTERS info)
 }
 }
 
+#if UNICODEHACK_LONGRUN_COUNTERS
 namespace
 {
 	// キャッシュ件数はスナップショット時にだけ、各 mutex を短時間取って数える。
 	void GatherLongRunCaches( LeeyesInternal::LongRun::CacheCounts* counts )
 	{
 		if( !counts ) return;
+		// 列挙補正状態の現在占有数は、スロットを走査して実測する（イベント加算だと
+		// 登録と破棄の競合でずれる）。
+		counts->searchContextCurrent = Kernel32::CountSearchContextEntries();
 		{
 			std::lock_guard<std::mutex> lock( Utility::gWidePathCacheMutex );
 			counts->widePath = Utility::gWidePathCache.size();
@@ -8775,8 +8788,13 @@ namespace
 			std::lock_guard<std::mutex> lock( SusieAM00::gArchiveRetryPathCacheMutex );
 			counts->archiveRetryPath = SusieAM00::gArchiveRetryPathCache.size();
 		}
+		{
+			std::lock_guard<std::mutex> lock( SusieAM00::gWideArchiveListMutex );
+			counts->wideArchiveLists = SusieAM00::gWideArchiveLists.size();
+		}
 	}
 }
+#endif
 
 BOOL APIENTRY DllMain( HMODULE hModule,
                        DWORD  ul_reason_for_call,
@@ -8789,7 +8807,9 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 	case DLL_PROCESS_ATTACH:
 		gInjectedModule = hModule;
 		gDisableAllHooks = ReadDisableAllHooksSetting(hModule);
+	#if UNICODEHACK_LONGRUN_COUNTERS
 		LeeyesInternal::LongRun::Install(&GatherLongRunCaches);
+	#endif
 		// install first, before anything else has a chance to trigger p9np's load
 		// これら3つは p9np.dll のクラッシュ回避で、A/B でも常に必要。
 		Kernel32::hookLoadLibrary();
