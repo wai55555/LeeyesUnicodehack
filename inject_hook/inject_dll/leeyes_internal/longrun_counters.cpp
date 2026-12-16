@@ -27,7 +27,6 @@ namespace
 	std::atomic<unsigned long long> gWrapImage{ 0 };
 	std::atomic<unsigned long long> gWrapArchive{ 0 };
 	std::atomic<unsigned long long> gThunkAllocFail{ 0 };
-	std::atomic<unsigned long long> gSearchContextCurrent{ 0 };
 	std::atomic<unsigned long long> gSearchContextMax{ 0 };
 	std::atomic<unsigned long long> gSearchContextDrop{ 0 };
 	std::atomic<unsigned long long> gFindFirst{ 0 };
@@ -43,13 +42,38 @@ namespace
 
 	std::atomic<unsigned long long> gLastSnapshotTick{ 0 };
 	std::atomic<bool> gGetPictureSuccessStreak{ false };
+	std::atomic<bool> gPendingImmediateSnapshot{ false }; // 破棄・サンク失敗の初回
+	std::atomic<bool> gPendingFailureSnapshot{ false };   // 成功続きからの初回失敗
 	std::atomic<bool> gEnabled{ false };
 	std::atomic<unsigned long long> gInstallTick{ 0 };
 	std::atomic<CacheGatherer> gGatherer{ nullptr };
 	std::mutex gSnapshotMutex;
 	const ULONGLONG kSnapshotIntervalMs = 60 * 1000;
-	const char* const kSnapshotFileName = "inject_dll_longrun.txt";
 	const int kSnapshotMaxBytes = 2048;
+
+	// プロセスごとに1件の固定ファイル。<dir>\inject_dll_longrun_<pid>.txt に上書きする。
+	bool BuildSnapshotPath( char* path, size_t capacity, bool temporary )
+	{
+		if( !path || capacity == 0 || !gInjectedModule ) return false;
+		char modulePath[MAX_PATH * 2] = {};
+		if( !::GetModuleFileNameA( gInjectedModule, modulePath, _countof( modulePath ) ) ) return false;
+		char* slash = strrchr( modulePath, '\\' );
+		char* base = slash ? slash + 1 : modulePath;
+		if( strcpy_s( base, _countof( modulePath ) - static_cast<size_t>( base - modulePath ),
+			temporary ? "inject_dll_longrun_.tmp" : "inject_dll_longrun_.txt" ) != 0 ) return false;
+		// 拡張子の前に PID を入れる。
+		char* dot = strrchr( base, '.' );
+		if( !dot ) return false;
+		char suffix[32] = {};
+		sprintf_s( suffix, _countof( suffix ), "%lu", static_cast<unsigned long>( ::GetCurrentProcessId() ) );
+		char tail[16] = {};
+		if( strcpy_s( tail, _countof( tail ), dot ) != 0 ) return false;
+		*dot = '\0';
+		if( strcat_s( base, _countof( modulePath ) - static_cast<size_t>( base - modulePath ), suffix ) != 0 ) return false;
+		if( strcat_s( base, _countof( modulePath ) - static_cast<size_t>( base - modulePath ), tail ) != 0 ) return false;
+		if( strcpy_s( path, capacity, modulePath ) != 0 ) return false;
+		return true;
+	}
 
 	bool ReadSetting()
 	{
@@ -87,13 +111,19 @@ namespace
 		}
 	}
 
-	// gSnapshotMutex を保持した状態で呼ぶ。
-	void WriteSnapshotLocked( ULONGLONG now )
+	// gSnapshotMutex を保持した状態で呼ぶ。置換まで成功したら true。
+	bool WriteSnapshotLocked( ULONGLONG now )
 	{
 		CacheCounts caches;
 		CacheGatherer gatherer = gGatherer.load();
 		if( gatherer ) gatherer( &caches );
 		caches.zipIndex = gZipIndexCache.load();
+		// 同時占有数の最大は、スナップショット時の実測値から更新する。
+		{
+			unsigned long long previous = gSearchContextMax.load();
+			while( caches.searchContextCurrent > previous
+				&& !gSearchContextMax.compare_exchange_weak( previous, caches.searchContextCurrent ) ) {}
+		}
 
 		PROCESS_MEMORY_COUNTERS_EX memory = {};
 		memory.cb = sizeof( memory );
@@ -109,6 +139,7 @@ namespace
 		char text[kSnapshotMaxBytes] = {};
 		const int length = _snprintf_s( text, _countof( text ), _TRUNCATE,
 			"leeyes_longrun_snapshot\r\n"
+			"pid=%lu\r\n"
 			"uptime_ms=%llu\r\n"
 			"wrap_image_count=%llu\r\n"
 			"wrap_archive_count=%llu\r\n"
@@ -142,6 +173,7 @@ namespace
 			"gdi_objects=%lu\r\n"
 			"user_objects=%lu\r\n"
 			"handles=%lu\r\n",
+			static_cast<unsigned long>( ::GetCurrentProcessId() ),
 			static_cast<unsigned long long>( now - gInstallTick.load() ),
 			gWrapImage.load(), gWrapArchive.load(), gThunkAllocFail.load(),
 			caches.searchContextCurrent, gSearchContextMax.load(), gSearchContextDrop.load(),
@@ -158,26 +190,21 @@ namespace
 			maxContiguous, totalFree,
 			static_cast<unsigned long>( gdi ), static_cast<unsigned long>( user ),
 			static_cast<unsigned long>( handles ) );
-		if( length <= 0 || !gInjectedModule ) return;
+		if( length <= 0 ) return false;
 		char path[MAX_PATH * 2] = {};
-		if( !::GetModuleFileNameA( gInjectedModule, path, _countof( path ) ) ) return;
-		char* slash = strrchr( path, '\\' );
-		char* base = slash ? slash + 1 : path;
-		if( strcpy_s( base, _countof( path ) - static_cast<size_t>( base - path ), kSnapshotFileName ) != 0 ) return;
 		char tempPath[MAX_PATH * 2] = {};
-		if( strcpy_s( tempPath, _countof( tempPath ), path ) != 0 ) return;
-		char* tempSlash = strrchr( tempPath, '\\' );
-		char* tempBase = tempSlash ? tempSlash + 1 : tempPath;
-		if( strcpy_s( tempBase, _countof( tempPath ) - static_cast<size_t>( tempBase - tempPath ),
-			"inject_dll_longrun.tmp" ) != 0 ) return;
+		if( !BuildSnapshotPath( path, _countof( path ), false )
+			|| !BuildSnapshotPath( tempPath, _countof( tempPath ), true ) ) return false;
 		FILE* file = nullptr;
-		if( fopen_s( &file, tempPath, "wb" ) != 0 || !file ) return;
+		if( fopen_s( &file, tempPath, "wb" ) != 0 || !file ) return false;
 		const size_t written = fwrite( text, 1, static_cast<size_t>( length ), file );
-		fclose( file );
-		if( written != static_cast<size_t>( length ) )
+		// 本文は CRT のバッファに収まるので、実書き込みの成否は fflush/fclose で分かる。
+		const bool flushed = fflush( file ) == 0;
+		const bool closed = fclose( file ) == 0;
+		if( written != static_cast<size_t>( length ) || !flushed || !closed )
 		{
 			::DeleteFileA( tempPath );
-			return;
+			return false;
 		}
 		wchar_t wideTemp[MAX_PATH * 2] = {};
 		wchar_t wideFinal[MAX_PATH * 2] = {};
@@ -186,20 +213,36 @@ namespace
 			|| !::MoveFileExW( wideTemp, wideFinal, MOVEFILE_REPLACE_EXISTING ) )
 		{
 			::DeleteFileA( tempPath );
+			return false;
 		}
+		return true;
 	}
 
 	// 書き出しの最終判定はロックの中で行う。immediate は最小間隔を課さない
-	// （破棄・サンク失敗の初回のみ）。
-	void TryWriteSnapshot( bool immediate )
+	// （破棄・サンク失敗の初回のみ）。呼び出し元の LastError は保存して戻す。
+	void TryWriteSnapshotInner( bool immediate )
 	{
 		if( !Enabled() ) return;
 		std::lock_guard<std::mutex> lock( gSnapshotMutex );
 		const ULONGLONG now = ::GetTickCount64();
 		const ULONGLONG last = gLastSnapshotTick.load();
-		if( !immediate && last != 0 && ( now - last ) < kSnapshotIntervalMs ) return;
-		gLastSnapshotTick.store( now );
-		WriteSnapshotLocked( now );
+		const bool pendingImmediate = gPendingImmediateSnapshot.load();
+		const bool bypassInterval = immediate || pendingImmediate;
+		if( !bypassInterval && last != 0 && ( now - last ) < kSnapshotIntervalMs ) return;
+		// 置換まで成功したときだけ次回の起点を進め、保留も消す（失敗時は持ち越す）。
+		if( WriteSnapshotLocked( now ) )
+		{
+			gLastSnapshotTick.store( now );
+			gPendingImmediateSnapshot.store( false );
+			gPendingFailureSnapshot.store( false );
+		}
+	}
+
+	void TryWriteSnapshot( bool immediate )
+	{
+		const DWORD savedError = ::GetLastError();
+		TryWriteSnapshotInner( immediate );
+		::SetLastError( savedError );
 	}
 
 } // namespace
@@ -225,28 +268,27 @@ void AddThunkAllocFail()
 {
 	if( !Enabled() ) return;
 	const unsigned long long count = gThunkAllocFail.fetch_add( 1 ) + 1;
-	if( count == 1 ) TryWriteSnapshot( true );
+	if( count == 1 )
+	{
+		gPendingImmediateSnapshot.store( true );
+		TryWriteSnapshot( true );
+	}
 }
 
 void AddSearchContextEnter()
 {
-	if( !Enabled() ) return;
-	// 現在の占有数はスナップショット時にスロットを走査して数える。ここでは最大値だけ。
-	const unsigned long long current = gSearchContextCurrent.fetch_add( 1 ) + 1;
-	unsigned long long previous = gSearchContextMax.load();
-	while( current > previous && !gSearchContextMax.compare_exchange_weak( previous, current ) ) {}
-}
-
-void AddSearchContextLeave()
-{
-	// 占有数の実測はスナップショット側で行うため、ここでは何もしない。
+	// 現在の占有数と最大値は、スナップショット時にスロットを走査して求める。
 }
 
 void AddSearchContextDrop()
 {
 	if( !Enabled() ) return;
 	const unsigned long long count = gSearchContextDrop.fetch_add( 1 ) + 1;
-	if( count == 1 ) TryWriteSnapshot( true );
+	if( count == 1 )
+	{
+		gPendingImmediateSnapshot.store( true );
+		TryWriteSnapshot( true );
+	}
 }
 
 void AddFindFirst() { if( Enabled() ) gFindFirst.fetch_add( 1 ); }
@@ -263,13 +305,13 @@ void AddGetPicture( bool ok, bool aliasUsed )
 	}
 	// 成功が続いたあとの最初の失敗だけを契機にする（失敗と成功が交互に来る
 	// 通常の生成では、連続が途切れるたびに書き出さない）。
-	bool firstFailure = false;
 	if( ok ) gGetPictureSuccessStreak.store( true );
-	else if( gGetPictureSuccessStreak.exchange( false ) ) firstFailure = true;
+	else if( gGetPictureSuccessStreak.exchange( false ) ) gPendingFailureSnapshot.store( true );
 	const ULONGLONG now = ::GetTickCount64();
 	const ULONGLONG last = gLastSnapshotTick.load();
 	const bool due = last == 0 || ( now - last ) >= kSnapshotIntervalMs;
-	if( due || firstFailure ) TryWriteSnapshot( false );
+	const bool pending = gPendingFailureSnapshot.load() || gPendingImmediateSnapshot.load();
+	if( due || pending ) TryWriteSnapshot( false );
 }
 
 void AddCreateFileSynthetic( bool ok )

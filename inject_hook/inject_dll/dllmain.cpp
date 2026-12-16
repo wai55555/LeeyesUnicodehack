@@ -2436,6 +2436,7 @@ std::shared_ptr<SearchContextEntry> gSearchContextEntries[128] = {};
 std::atomic<HANDLE> gLastSearchHandle = INVALID_HANDLE_VALUE;
 std::shared_ptr<SearchContextEntry> gLastSearchEntry;
 
+#if UNICODEHACK_LONGRUN_COUNTERS
 // 現在の占有数（スナップショット用）。イベント加算だと登録と破棄の競合でずれるため、
 // スロットを走査して実測する。
 unsigned long long CountSearchContextEntries()
@@ -2445,6 +2446,7 @@ unsigned long long CountSearchContextEntries()
 		if( std::atomic_load( &slot ) ) ++count;
 	return count;
 }
+#endif
 
 void RememberSearchContext( HANDLE handle, const SearchContext& context )
 {
