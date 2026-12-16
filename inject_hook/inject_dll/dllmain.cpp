@@ -41,6 +41,7 @@
 #include "leeyes_internal/alloc_probe.h"
 #include "leeyes_internal/thumbnail_probe.h"
 #include "leeyes_internal/window_capture.h"
+#include "leeyes_internal/longrun_counters.h"
 #if UNICODEHACK_PLUGIN_DEBUG
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -2435,6 +2436,18 @@ std::shared_ptr<SearchContextEntry> gSearchContextEntries[128] = {};
 std::atomic<HANDLE> gLastSearchHandle = INVALID_HANDLE_VALUE;
 std::shared_ptr<SearchContextEntry> gLastSearchEntry;
 
+#if UNICODEHACK_LONGRUN_COUNTERS
+// 現在の占有数（スナップショット用）。イベント加算だと登録と破棄の競合でずれるため、
+// スロットを走査して実測する。
+unsigned long long CountSearchContextEntries()
+{
+	unsigned long long count = 0;
+	for( auto& slot : gSearchContextEntries )
+		if( std::atomic_load( &slot ) ) ++count;
+	return count;
+}
+#endif
+
 void RememberSearchContext( HANDLE handle, const SearchContext& context )
 {
 	if( handle == INVALID_HANDLE_VALUE ) return;
@@ -2452,11 +2465,14 @@ void RememberSearchContext( HANDLE handle, const SearchContext& context )
 		std::shared_ptr<SearchContextEntry> empty;
 		if( std::atomic_compare_exchange_strong(&slot, &empty, entry) )
 		{
+			LeeyesInternal::LongRun::AddSearchContextEnter();
 			std::atomic_store(&gLastSearchEntry, entry);
 			gLastSearchHandle.store(handle);
 			return;
 		}
 	}
+	// 128 枠が埋まっていて登録できなかった。
+	LeeyesInternal::LongRun::AddSearchContextDrop();
 }
 
 std::shared_ptr<SearchContextEntry> FindSearchContext( HANDLE handle )
@@ -2725,6 +2741,7 @@ FindFirstFileFPtr originalFindFirstFile = nullptr;
 
 HANDLE  WINAPI FindFirstFileHook(LPCTSTR lpFileName,  LPWIN32_FIND_DATA lpFindFileData )
 {
+	LeeyesInternal::LongRun::AddFindFirst();
 	HANDLE ret = originalFindFirstFile(lpFileName,lpFindFileData);
 	// A best-fit CP932 spelling can contain no '?' yet name a different Unicode
 	// entry (U+00B7 becomes U+30FB). Delphi also uses FindFirstFile for file
@@ -2883,6 +2900,7 @@ FindNextFileFPtr originalFindNextFile = nullptr;
 
 BOOL  WINAPI FindNextFileHook(HANDLE hFindFile,       LPWIN32_FIND_DATA lpFindFileData   )
 {
+	LeeyesInternal::LongRun::AddFindNext();
 	auto contextEntry = FindSearchContext( hFindFile );
 	bool hasContext = contextEntry != nullptr;
 	SearchContext context;
@@ -2967,6 +2985,7 @@ FindCloseFPtr originalFindClose = nullptr;
 
 BOOL WINAPI FindCloseHook( HANDLE hFindFile )
 {
+	LeeyesInternal::LongRun::AddFindClose();
 	#if UNICODEHACK_PATH_DEBUG
 	Perf::RecordFindClose();
 	Perf::RecordWideEnumerationClose( hFindFile );
@@ -3144,6 +3163,8 @@ HANDLE  WINAPI CreateFileAHook(    __in     LPCSTR lpFileName,
 	#endif
 		::SetLastError(lastErr2);
 	}
+	if( hasSyntheticAlias )
+		LeeyesInternal::LongRun::AddCreateFileSynthetic( ret != INVALID_HANDLE_VALUE );
 #if UNICODEHACK_PLUGIN_DEBUG
 	DWORD failureError = originalErrorA;
 	if( ret == INVALID_HANDLE_VALUE && ShouldLogFileOpenFailureA(lpFileName, failureError) )
@@ -6162,6 +6183,7 @@ bool ExtractZipEntry( const std::wstring& path, long index, HLOCAL* outputHandle
 		std::lock_guard<std::mutex> lock(cacheMutex);
 		auto inserted = cache.emplace(path, entries);
 		if( !inserted.second ) entries = inserted.first->second;
+		else LeeyesInternal::LongRun::AddZipIndexCache();
 	}
 	if( (size_t)index >= entries->size() ) return false;
 	const ZipEntryInfo& entry = (*entries)[(size_t)index];
@@ -7563,7 +7585,7 @@ __declspec(naked) int __stdcall ArchiveGetFileDispatch()
 void* CreateArchivePluginThunk(ArchivePluginCallContext* context, void* dispatch)
 {
 	BYTE* code = reinterpret_cast<BYTE*>(::VirtualAlloc(nullptr, 10, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-	if( !code ) return nullptr;
+	if( !code ) { LeeyesInternal::LongRun::AddThunkAllocFail(); return nullptr; }
 	code[0] = 0xB8;
 	*reinterpret_cast<DWORD*>(code + 1) = static_cast<DWORD>(reinterpret_cast<uintptr_t>(context));
 	code[5] = 0xE9;
@@ -7571,6 +7593,7 @@ void* CreateArchivePluginThunk(ArchivePluginCallContext* context, void* dispatch
 	if( relative < INT32_MIN || relative > INT32_MAX )
 	{
 		::VirtualFree(code, 0, MEM_RELEASE);
+		LeeyesInternal::LongRun::AddThunkAllocFail();
 		return nullptr;
 	}
 	*reinterpret_cast<LONG*>(code + 6) = static_cast<LONG>(relative);
@@ -7610,6 +7633,7 @@ FARPROC WrapArchivePluginFunction(HMODULE hModule, const char* procName, FARPROC
 	context->module = hModule;
 	strncpy_s(context->moduleName, sizeof(context->moduleName), moduleName ? moduleName : "", _TRUNCATE);
 	void* thunk = CreateArchivePluginThunk(context, dispatch);
+	if( thunk ) LeeyesInternal::LongRun::AddWrapArchive();
 	return thunk ? reinterpret_cast<FARPROC>(thunk) : original;
 }
 
@@ -8021,6 +8045,7 @@ int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf,
 		int ret = original( Buf, Len, Flag, pHBInfo, pHBm, PrgressCallback, Data );
 		if( ret != SPI_ALL_RIGHT && pathCall
 			&& VideoThumbnailFallback( Buf, pHBInfo, pHBm ) ) ret = SPI_ALL_RIGHT;
+		LeeyesInternal::LongRun::AddGetPicture( ret == SPI_ALL_RIGHT, false );
 #if UNICODEHACK_PLUGIN_DEBUG
 		RecordImagePluginCall(context, "GetPicture", Buf, Flag, ret);
 #endif
@@ -8046,6 +8071,7 @@ int __stdcall GetPictureDispatchImpl(ImagePluginCallContext* context, LPSTR Buf,
 	}
 	if( ret != SPI_ALL_RIGHT && pathCall && VideoThumbnailFallback( Buf, pHBInfo, pHBm ) )
 		ret = SPI_ALL_RIGHT;
+	LeeyesInternal::LongRun::AddGetPicture( ret == SPI_ALL_RIGHT, true );
 #if UNICODEHACK_PLUGIN_DEBUG
 	RecordImagePluginCall(context, "GetPicture", Buf, Flag, ret);
 #endif
@@ -8196,7 +8222,7 @@ __declspec(naked) int __stdcall GetPictureDispatch()
 void* CreateImagePluginThunk(ImagePluginCallContext* context, void* dispatch)
 {
 	BYTE* code = reinterpret_cast<BYTE*>(::VirtualAlloc(nullptr, 10, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-	if( !code ) return nullptr;
+	if( !code ) { LeeyesInternal::LongRun::AddThunkAllocFail(); return nullptr; }
 	code[0] = 0xB8; // mov eax, immediate context
 	*reinterpret_cast<DWORD*>(code + 1) = static_cast<DWORD>(reinterpret_cast<uintptr_t>(context));
 	code[5] = 0xE9; // jmp dispatch
@@ -8204,6 +8230,7 @@ void* CreateImagePluginThunk(ImagePluginCallContext* context, void* dispatch)
 	if( relative < INT32_MIN || relative > INT32_MAX )
 	{
 		::VirtualFree(code, 0, MEM_RELEASE);
+		LeeyesInternal::LongRun::AddThunkAllocFail();
 		return nullptr;
 	}
 	*reinterpret_cast<LONG*>(code + 6) = static_cast<LONG>(relative);
@@ -8293,6 +8320,7 @@ FARPROC WrapImagePluginFunction( HMODULE hModule, const char* procName, FARPROC 
 	(void)hModule;
 
 	void* thunk = CreateImagePluginThunk(context, dispatch);
+	if( thunk ) LeeyesInternal::LongRun::AddWrapImage();
 	return thunk ? reinterpret_cast<FARPROC>(thunk) : original;
 }
 
@@ -8723,6 +8751,53 @@ LONG WINAPI VectoredHandler(PEXCEPTION_POINTERS info)
 }
 }
 
+#if UNICODEHACK_LONGRUN_COUNTERS
+namespace
+{
+	// キャッシュ件数はスナップショット時にだけ、各 mutex を短時間取って数える。
+	void GatherLongRunCaches( LeeyesInternal::LongRun::CacheCounts* counts )
+	{
+		if( !counts ) return;
+		// 列挙補正状態の現在占有数は、スロットを走査して実測する（イベント加算だと
+		// 登録と破棄の競合でずれる）。
+		counts->searchContextCurrent = Kernel32::CountSearchContextEntries();
+		{
+			std::lock_guard<std::mutex> lock( Utility::gWidePathCacheMutex );
+			counts->widePath = Utility::gWidePathCache.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( Utility::gSyntheticPathAliasesMutex );
+			counts->syntheticPathAliases = Utility::gSyntheticPathAliases.size();
+			counts->syntheticLeafAliases = Utility::gSyntheticLeafAliases.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( Utility::gLossyDisplayNamesMutex );
+			counts->lossyDisplayNames = Utility::gLossyDisplayNames.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( Utility::gFullyAsciiAliasCacheMutex );
+			counts->fullyAsciiAlias = Utility::gFullyAsciiAliasCache.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( Utility::gPrivateDirectoryAliasCacheMutex );
+			counts->privateDirectoryAlias = Utility::gPrivateDirectoryAliasCache.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( SusieAM00::gArchiveWidePathCacheMutex );
+			counts->archiveWidePath = SusieAM00::gArchiveWidePathCache.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( SusieAM00::gArchiveRetryPathCacheMutex );
+			counts->archiveRetryPath = SusieAM00::gArchiveRetryPathCache.size();
+		}
+		{
+			std::lock_guard<std::mutex> lock( SusieAM00::gWideArchiveListMutex );
+			counts->wideArchiveLists = SusieAM00::gWideArchiveLists.size();
+		}
+	}
+}
+#endif
+
 BOOL APIENTRY DllMain( HMODULE hModule,
                        DWORD  ul_reason_for_call,
                        LPVOID lpReserved
@@ -8734,6 +8809,9 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 	case DLL_PROCESS_ATTACH:
 		gInjectedModule = hModule;
 		gDisableAllHooks = ReadDisableAllHooksSetting(hModule);
+	#if UNICODEHACK_LONGRUN_COUNTERS
+		LeeyesInternal::LongRun::Install(&GatherLongRunCaches);
+	#endif
 		// install first, before anything else has a chance to trigger p9np's load
 		// これら3つは p9np.dll のクラッシュ回避で、A/B でも常に必要。
 		Kernel32::hookLoadLibrary();
