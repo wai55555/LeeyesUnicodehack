@@ -40,7 +40,9 @@ namespace
 	std::atomic<unsigned long long> gCreateFileSyntheticFail{ 0 };
 	std::atomic<unsigned long long> gZipIndexCache{ 0 };
 
-	std::atomic<unsigned long long> gLastSnapshotTick{ 0 };
+	// 直近の書き出し試行時刻（成功・失敗のどちらでも進める）。恒常的に失敗する
+	// 環境で、GetPicture のたびにフル書き出しを試みないための間引きに使う。
+	std::atomic<unsigned long long> gLastSnapshotAttemptTick{ 0 };
 	std::atomic<bool> gGetPictureSuccessStreak{ false };
 	std::atomic<bool> gPendingImmediateSnapshot{ false }; // 破棄・サンク失敗の初回
 	std::atomic<bool> gPendingFailureSnapshot{ false };   // 成功続きからの初回失敗
@@ -56,7 +58,9 @@ namespace
 	{
 		if( !path || capacity == 0 || !gInjectedModule ) return false;
 		char modulePath[MAX_PATH * 2] = {};
-		if( !::GetModuleFileNameA( gInjectedModule, modulePath, _countof( modulePath ) ) ) return false;
+		const DWORD moduleLength = ::GetModuleFileNameA( gInjectedModule, modulePath, _countof( modulePath ) );
+		// 切り詰め（バッファ長と同じ戻り値）も失敗として扱う。
+		if( moduleLength == 0 || moduleLength >= _countof( modulePath ) ) return false;
 		char* slash = strrchr( modulePath, '\\' );
 		char* base = slash ? slash + 1 : modulePath;
 		if( strcpy_s( base, _countof( modulePath ) - static_cast<size_t>( base - modulePath ),
@@ -218,30 +222,31 @@ namespace
 		return true;
 	}
 
-	// 書き出しの最終判定はロックの中で行う。immediate は最小間隔を課さない
-	// （破棄・サンク失敗の初回のみ）。呼び出し元の LastError は保存して戻す。
-	void TryWriteSnapshotInner( bool immediate )
+	// 書き出しの最終判定はロックの中で行う。書き出しに失敗しても試行時刻は進め、
+	// 再試行も最小間隔で間引く（書き込み不可の環境で毎回フル走査しない）。
+	// 保留フラグは集計前に引き取り、失敗時に戻す。呼び出し元の LastError は保存して戻す。
+	void TryWriteSnapshotInner()
 	{
 		if( !Enabled() ) return;
 		std::lock_guard<std::mutex> lock( gSnapshotMutex );
 		const ULONGLONG now = ::GetTickCount64();
-		const ULONGLONG last = gLastSnapshotTick.load();
-		const bool pendingImmediate = gPendingImmediateSnapshot.load();
-		const bool bypassInterval = immediate || pendingImmediate;
-		if( !bypassInterval && last != 0 && ( now - last ) < kSnapshotIntervalMs ) return;
-		// 置換まで成功したときだけ次回の起点を進め、保留も消す（失敗時は持ち越す）。
-		if( WriteSnapshotLocked( now ) )
+		const ULONGLONG last = gLastSnapshotAttemptTick.load();
+		if( last != 0 && ( now - last ) < kSnapshotIntervalMs ) return;
+		gLastSnapshotAttemptTick.store( now );
+		// 集計中に他スレッドが立てた保留は消さないよう、ここで引き取る。
+		const bool consumedImmediate = gPendingImmediateSnapshot.exchange( false );
+		const bool consumedFailure = gPendingFailureSnapshot.exchange( false );
+		if( !WriteSnapshotLocked( now ) )
 		{
-			gLastSnapshotTick.store( now );
-			gPendingImmediateSnapshot.store( false );
-			gPendingFailureSnapshot.store( false );
+			if( consumedImmediate ) gPendingImmediateSnapshot.store( true );
+			if( consumedFailure ) gPendingFailureSnapshot.store( true );
 		}
 	}
 
-	void TryWriteSnapshot( bool immediate )
+	void TryWriteSnapshot()
 	{
 		const DWORD savedError = ::GetLastError();
-		TryWriteSnapshotInner( immediate );
+		TryWriteSnapshotInner();
 		::SetLastError( savedError );
 	}
 
@@ -258,7 +263,7 @@ void Install( CacheGatherer gatherer )
 	gEnabled.store( ReadSetting() );
 	gInstallTick.store( ::GetTickCount64() );
 	gGatherer.store( gatherer );
-	gLastSnapshotTick.store( 0 );
+	gLastSnapshotAttemptTick.store( 0 );
 }
 
 void AddWrapImage() { if( Enabled() ) gWrapImage.fetch_add( 1 ); }
@@ -271,7 +276,7 @@ void AddThunkAllocFail()
 	if( count == 1 )
 	{
 		gPendingImmediateSnapshot.store( true );
-		TryWriteSnapshot( true );
+		TryWriteSnapshot();
 	}
 }
 
@@ -287,7 +292,7 @@ void AddSearchContextDrop()
 	if( count == 1 )
 	{
 		gPendingImmediateSnapshot.store( true );
-		TryWriteSnapshot( true );
+		TryWriteSnapshot();
 	}
 }
 
@@ -308,10 +313,10 @@ void AddGetPicture( bool ok, bool aliasUsed )
 	if( ok ) gGetPictureSuccessStreak.store( true );
 	else if( gGetPictureSuccessStreak.exchange( false ) ) gPendingFailureSnapshot.store( true );
 	const ULONGLONG now = ::GetTickCount64();
-	const ULONGLONG last = gLastSnapshotTick.load();
+	const ULONGLONG last = gLastSnapshotAttemptTick.load();
 	const bool due = last == 0 || ( now - last ) >= kSnapshotIntervalMs;
 	const bool pending = gPendingFailureSnapshot.load() || gPendingImmediateSnapshot.load();
-	if( due || pending ) TryWriteSnapshot( false );
+	if( due || pending ) TryWriteSnapshot();
 }
 
 void AddCreateFileSynthetic( bool ok )
